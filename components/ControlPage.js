@@ -1,10 +1,30 @@
-import React, { useState, useEffect, useRef } from "react";
-import { View, Text, StyleSheet, SafeAreaView, TouchableOpacity, StatusBar, Platform, ScrollView } from "react-native";
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import {
+  View,
+  Text,
+  StyleSheet,
+  SafeAreaView,
+  TouchableOpacity,
+  StatusBar,
+  Platform,
+  ScrollView,
+} from 'react-native';
 import Slider from '@react-native-community/slider';
-import { MaterialIcons } from "@expo/vector-icons";
-import Paho from "paho-mqtt";
-import * as SecureStore from "expo-secure-store";
+import { MaterialIcons } from '@expo/vector-icons';
+import { useFocusEffect } from '@react-navigation/native';
+import Paho from 'paho-mqtt';
 import * as Notifications from 'expo-notifications';
+import DeviceSelector from './DeviceSelector';
+import TankIndicator from './TankIndicator';
+import { formatDeviceId, useDevices } from '../services/devices';
+import { 
+  subscribeToDeviceTree, 
+  parseDeviceIdFromTopic, 
+  parseDeviceStatus as parseStatusPayload,
+  buildTopic,
+  parseStringPayload,
+  useMqtt,
+} from '../services/mqtt';
 
 // Configure notifications handler
 Notifications.setNotificationHandler({
@@ -16,53 +36,73 @@ Notifications.setNotificationHandler({
 });
 
 const ControlPage = ({ navigation }) => {
-  const [deviceAdded, setDeviceAdded] = useState(false);
+  const { client, isConnected: mqttConnected, addMessageListener, reconnect } = useMqtt();
+
+  // Device storage hook
+  const { 
+    devices: storedDevices, 
+    loading: devicesLoading,
+    refreshDevices,
+  } = useDevices();
+
   const [isRunning, setIsRunning] = useState(false);
-  const [pumpStatus, setPumpStatus] = useState("off");
+  const [pumpStatus, setPumpStatus] = useState('off');
   const [duration, setDuration] = useState(5);
-  const [isOnline, setIsOnline] = useState(false);
-  const [client, setClient] = useState(null);
   const [notificationPermission, setNotificationPermission] = useState(false);
-  const [devices, setDevices] = useState([]); // Store all discovered devices
-  const [currentDevice, setCurrentDevice] = useState(""); // Currently selected device
-  const [availableDevices, setAvailableDevices] = useState([]); // List of available devices for UI
-  
-  const pumpTriggerTopic = "${currentDevice}/pump_trigger";
-  const pumpStatusTopic = "${currentDevice}/pump_status";
-  const heartbeatTopicPattern = "+/heartbeat"; // MQTT wildcard pattern for device heartbeat
-  const devicePumpStatusPattern = "+/pump_status"; // MQTT wildcard pattern for device pump status
-  
+  const [currentDevice, setCurrentDevice] = useState(null); // Now stores device object
+  const [deviceStatus, setDeviceStatus] = useState({}); // Per-device online/offline status
+  const [tankStatus, setTankStatus] = useState({}); // Per-device tank status
+
   const timerRef = useRef(null);
-  const lastMessageTimeRef = useRef(null);
-  const connectionCheckIntervalRef = useRef(null);
-  const lastPumpStatusRef = useRef("off");
+  const lastPumpStatusRef = useRef('off');
+  const pumpStatusesRef = useRef({});
   const notificationListener = useRef();
   const responseListener = useRef();
-  const devicesRef = useRef(new Set()); // Using ref to track devices without triggering re-renders
-  const deviceHeartbeatTimes = useRef({}); // Track last heartbeat time for each device
+  const deviceStatusRef = useRef({});
+  const subscribedDevicesRef = useRef(new Set());
+  const wasMqttConnectedRef = useRef(false);
+
+  // Refresh devices when page is focused (to get updated names, etc.)
+  useFocusEffect(
+    useCallback(() => {
+      refreshDevices();
+    }, [refreshDevices])
+  );
+
+  // Check if current device is available for actions
+  const isDeviceAvailable = useCallback(() => {
+    if (!currentDevice) return false;
+    if (!currentDevice.active) return false;
+    const status = deviceStatus[currentDevice.id];
+    return status === 'online';
+  }, [currentDevice, deviceStatus]);
+
+  // Update device status
+  const updateDeviceStatus = useCallback((deviceId, isOnline) => {
+    const statusStr = isOnline ? 'online' : 'offline';
+    deviceStatusRef.current = { ...deviceStatusRef.current, [deviceId]: statusStr };
+    setDeviceStatus(prev => ({ ...prev, [deviceId]: statusStr }));
+    console.log(`ControlPage: Device ${deviceId} status: ${statusStr}`);
+  }, []);
 
   // Register for push notifications
   useEffect(() => {
-    registerForPushNotificationsAsync().then(token => {
-      console.log('Push notifications ready');
-    });
+    registerForPushNotificationsAsync();
 
-    // This listener is fired whenever a notification is received while the app is foregrounded
     notificationListener.current = Notifications.addNotificationReceivedListener(notification => {
       console.log('Notification received:', notification);
     });
 
-    // This listener is fired whenever a user taps on or interacts with a notification
     responseListener.current = Notifications.addNotificationResponseReceivedListener(response => {
       console.log('Notification interaction:', response);
     });
 
     return () => {
       if (notificationListener.current) {
-        Notifications.removeNotificationSubscription(notificationListener.current);
+        notificationListener.current.remove();
       }
       if (responseListener.current) {
-        Notifications.removeNotificationSubscription(responseListener.current);
+        responseListener.current.remove();
       }
     };
   }, []);
@@ -81,24 +121,25 @@ const ControlPage = ({ navigation }) => {
 
       const { status: existingStatus } = await Notifications.getPermissionsAsync();
       let finalStatus = existingStatus;
-      
+
       if (existingStatus !== 'granted') {
         const { status } = await Notifications.requestPermissionsAsync();
         finalStatus = status;
       }
-      
+
       if (finalStatus !== 'granted') {
         console.log('Failed to get push token for push notification!');
         setNotificationPermission(false);
-        return;
+        return false;
       }
-      
+
       setNotificationPermission(true);
       console.log('Push notification permission granted');
-      
+      return true;
     } catch (error) {
       console.error('Error setting up push notifications:', error);
       setNotificationPermission(false);
+      return false;
     }
   }
 
@@ -119,7 +160,7 @@ const ControlPage = ({ navigation }) => {
           priority: 'high',
           autoDismiss: true,
         },
-        trigger: null, // Send immediately
+        trigger: null,
       });
       console.log(`Push notification sent: ${title} - ${body}`);
     } catch (error) {
@@ -127,371 +168,253 @@ const ControlPage = ({ navigation }) => {
     }
   };
 
-  const handlePumpStatusChange = (newStatus, deviceName) => {
+  const handlePumpStatusChange = (newStatus, deviceName, notify = true) => {
     const oldStatus = lastPumpStatusRef.current;
-    
+
     if (newStatus !== oldStatus) {
       lastPumpStatusRef.current = newStatus;
-      
-      if (newStatus === "on") {
+
+      if (notify && newStatus === 'on') {
         sendPushNotification(
-          "🚰 Pump Started", 
+          '🚰 Pump Started',
           `Water pump on ${deviceName || 'device'} is now running for ${duration} seconds`
         );
-      } else if (newStatus === "off" && oldStatus === "on") {
+      } else if (notify && newStatus === 'off' && oldStatus === 'on') {
         sendPushNotification(
-          "✅ Pump Stopped", 
+          '✅ Pump Stopped',
           `Water pump on ${deviceName || 'device'} has been turned off`
         );
       }
     }
   };
 
-  // Extract device name from topic
-  const extractDeviceName = (topic) => {
-    // Topic format: [DEVICENAME]/heartbeat or [DEVICENAME]/pump_status
-    const parts = topic.split('/');
-    return parts.length > 0 ? parts[0] : null;
-  };
+  // Subscribe to topics for active devices
+  const subscribeToActiveDevices = useCallback((mqttClient) => {
+    if (!mqttClient || !mqttClient.isConnected()) return;
 
-  // Add a new device to the list
-  const addNewDevice = (deviceName) => {
-    if (!devicesRef.current.has(deviceName)) {
-      devicesRef.current.add(deviceName);
-      
-      // Update state for UI
-      setDevices(prev => {
-        const updated = [...prev, deviceName];
-        setAvailableDevices(updated);
-        return updated;
-      });
-      
-      // If this is the first device, set it as current
-      if (devicesRef.current.size === 1) {
-        setCurrentDevice(deviceName);
-      }
-      
-      console.log(`New device discovered: ${deviceName}`);
-      
-      // Send notification for new device
-      sendPushNotification(
-        "🔍 New Device Found",
-        `BeeGreen device "${deviceName}" is now online`
-      );
-    }
+    const activeDevices = storedDevices.filter(d => d.active);
     
-    // Update heartbeat time
-    deviceHeartbeatTimes.current[deviceName] = Date.now();
-  };
-
-  // Check for offline devices
-  const checkDeviceHeartbeats = () => {
-    const now = Date.now();
-    const offlineThreshold = 1200000; // 20 minutes
-    
-    Object.keys(deviceHeartbeatTimes.current).forEach(deviceName => {
-      const lastHeartbeat = deviceHeartbeatTimes.current[deviceName];
-      if (now - lastHeartbeat > offlineThreshold) {
-        console.log(`Device ${deviceName} is offline`);
-        // You could add logic here to mark device as offline in UI
+    activeDevices.forEach(device => {
+      if (!subscribedDevicesRef.current.has(device.id)) {
+        subscribeToDeviceTree(mqttClient, device.id);
+        subscribedDevicesRef.current.add(device.id);
+        if (deviceStatusRef.current[device.id] === undefined) {
+          updateDeviceStatus(device.id, false);
+        }
       }
     });
-  };
+  }, [storedDevices, updateDeviceStatus]);
+
+  // Handle MQTT message
+  const handleMqttMessage = useCallback((message) => {
+    const topic = message.destinationName;
+    const deviceId = parseDeviceIdFromTopic(topic);
+
+    // Handle device status messages
+    if (topic.endsWith('/status')) {
+      if (deviceId) {
+        const isOnline = parseStatusPayload(message);
+        updateDeviceStatus(deviceId, isOnline);
+      }
+    }
+    // Only a live heartbeat confirms liveness; retained status is authoritative on reconnect.
+    else if (topic.endsWith('/heartbeat')) {
+      if (deviceId && message.retained !== true) {
+        updateDeviceStatus(deviceId, true);
+      }
+    }
+    // Handle pump status messages
+    else if (topic.endsWith('/pump_status')) {
+      const status = parseStringPayload(message.payloadString).toLowerCase();
+
+      if (deviceId && (status === 'on' || status === 'off')) {
+        pumpStatusesRef.current = { ...pumpStatusesRef.current, [deviceId]: status };
+        if (currentDevice && deviceId === currentDevice.id) {
+          handlePumpStatusChange(status, currentDevice.id, message.retained !== true);
+          setPumpStatus(status);
+          setIsRunning(status === 'on');
+
+          if (status === 'off' && timerRef.current) {
+            clearTimeout(timerRef.current);
+          }
+        }
+      } else {
+        console.warn(`ControlPage: Ignoring invalid pump_status payload for ${deviceId || topic}.`);
+      }
+    }
+    // Handle tank_empty messages
+    else if (topic.endsWith('/tank_empty')) {
+      if (deviceId) {
+        const payload = parseStringPayload(message.payloadString);
+        if (payload === '0' || payload === '1') {
+          const isEmpty = payload === '1';
+          setTankStatus(prev => ({ ...prev, [deviceId]: isEmpty }));
+          console.log(`ControlPage: Tank status for ${deviceId}: ${isEmpty ? 'EMPTY' : 'NOT EMPTY'}`);
+        } else {
+          console.warn(`ControlPage: Ignoring invalid tank_empty payload for ${deviceId}.`);
+        }
+      }
+    }
+  }, [currentDevice, updateDeviceStatus]);
 
   useEffect(() => {
-    const fetchSavedData = async () => {
-      const config = await SecureStore.getItemAsync("config");
-      if (config) {
-        const parsedConfig = JSON.parse(config);
-        setDeviceAdded(parsedConfig.deviceAdded || false);
+    return addMessageListener(handleMqttMessage);
+  }, [addMessageListener, handleMqttMessage]);
 
-        if (parsedConfig.mqttServer) {
-          const mqttClient = new Paho.Client(
-            parsedConfig.mqttServer,
-            Number(parsedConfig.mqttPort),
-            "clientId-" + Math.random().toString(16).substr(2, 8)
-          );
+  useEffect(() => {
+    if (wasMqttConnectedRef.current && !mqttConnected) {
+      subscribedDevicesRef.current.clear();
+      sendPushNotification('🔌 Connection Lost', 'Lost connection to MQTT broker');
+    }
 
-          mqttClient.onMessageArrived = (message) => {
-            const topic = message.destinationName;
-            const deviceName = extractDeviceName(topic);
-            
-            // Handle heartbeat messages
-            if (topic.endsWith('/heartbeat')) {
-              if (deviceName) {
-                addNewDevice(deviceName);
-                setIsOnline(true);
-                lastMessageTimeRef.current = Date.now();
-                
-                // Notify on reconnection for this specific device
-                if (!isOnline) {
-                  sendPushNotification(
-                    "🔗 Reconnected", 
-                    `Connection to BeeGreen device "${deviceName}" restored`
-                  );
-                }
-              }
-            }
-            // Handle pump status messages
-            else if (topic.endsWith('/pump_status')) {
-              try {
-                const payload = JSON.parse(message.payloadString);
-                const status = payload.payload.toLowerCase();
-                
-                // Handle pump status change for this device
-                handlePumpStatusChange(status, deviceName);
-                
-                setPumpStatus(status);
-                setIsRunning(status === "on");
-                setDeviceAdded(true);
-                setIsOnline(true);
-                lastMessageTimeRef.current = Date.now();
-                
-                if (status === "off" && timerRef.current) {
-                  clearTimeout(timerRef.current);
-                }
-              } catch (error) {
-                console.error("Error parsing message:", error);
-              }
-            }
-            // Backward compatibility with old topics
-            else if (topic === pumpStatusTopic) {
-              try {
-                const payload = JSON.parse(message.payloadString);
-                const status = payload.payload.toLowerCase();
-                
-                // Handle pump status change
-                handlePumpStatusChange(status);
-                
-                setPumpStatus(status);
-                setIsRunning(status === "on");
-                setDeviceAdded(true);
-                setIsOnline(true);
-                lastMessageTimeRef.current = Date.now();
-                
-                if (status === "off" && timerRef.current) {
-                  clearTimeout(timerRef.current);
-                }
-              } catch (error) {
-                console.error("Error parsing message:", error);
-              }
-            }
-          };
+    wasMqttConnectedRef.current = mqttConnected;
+  }, [mqttConnected, sendPushNotification]);
 
-          mqttClient.connect({
-            onSuccess: () => {
-              // Subscribe to wildcard topics for multi-device support
-              mqttClient.subscribe(heartbeatTopicPattern);
-              mqttClient.subscribe(devicePumpStatusPattern);
-              
-              // Also subscribe to old topics for backward compatibility
-              mqttClient.subscribe(pumpStatusTopic);
-              
-              setIsOnline(true);
-              
-              // Send connection notification
-              sendPushNotification(
-                "🔗 Connected", 
-                "Successfully connected to MQTT broker"
-              );
-
-              // Start checking for message freshness
-              connectionCheckIntervalRef.current = setInterval(() => {
-                if (lastMessageTimeRef.current && 
-                    Date.now() - lastMessageTimeRef.current > 1200000) {
-                  setIsOnline(false);
-                  sendPushNotification(
-                    "⚠️ Connection Issue", 
-                    "No messages received for 20 minutes"
-                  );
-                }
-                
-                // Check device heartbeats
-                checkDeviceHeartbeats();
-              }, 5000);
-            },
-            onFailure: (err) => {
-              console.error("Connection failed", err);
-              setIsOnline(false);
-              sendPushNotification(
-                "❌ Connection Failed", 
-                "Unable to connect to MQTT broker"
-              );
-            },
-            useSSL: true,
-            userName: parsedConfig.mqttUser,
-            password: parsedConfig.mqttPassword,
-          });
-
-          mqttClient.onConnectionLost = (responseObject) => {
-            if (responseObject.errorCode !== 0) {
-              console.log("Connection lost:", responseObject.errorMessage);
-              setIsOnline(false);
-              sendPushNotification(
-                "🔌 Connection Lost", 
-                "Lost connection to MQTT broker"
-              );
-            }
-          };
-
-          setClient(mqttClient);
-        }
-      }
-    };
-
-    fetchSavedData();
-
+  useEffect(() => {
     return () => {
       if (timerRef.current) clearTimeout(timerRef.current);
-      if (connectionCheckIntervalRef.current) {
-        clearInterval(connectionCheckIntervalRef.current);
-      }
     };
-  }, [duration]);
+  }, []);
 
-  const handlePumpControl = (start) => {
-    if (client && client.isConnected()) {
-      setIsOnline(true);
-      
-      // Determine which topic to use based on current device
-      let targetTopic;
-      if (currentDevice) {
-        targetTopic = `${currentDevice}/pump_trigger`;
-      } else {
-        targetTopic = pumpTriggerTopic; // Fallback to old topic
-      }
-      
-      const message = new Paho.Message(start ? duration.toString() : "0");
-      message.destinationName = targetTopic;
-      message.qos = 1;
-      client.send(message);
-      lastMessageTimeRef.current = Date.now();
-      
-      // Send immediate feedback for user action
-      const deviceInfo = currentDevice ? ` for device "${currentDevice}"` : '';
-      if (start) {
-        sendPushNotification(
-          "⏱️ Pump Starting", 
-          `Sending start command${deviceInfo} for ${duration} seconds...`
-        );
-        
-        // Set timeout as fallback
-        timerRef.current = setTimeout(() => {
-          setIsRunning(false);
-          setPumpStatus("off");
-          handlePumpStatusChange("off");
-        }, duration * 1000);
-      } else {
-        sendPushNotification(
-          "🛑 Stopping Pump", 
-          `Sending stop command${deviceInfo}...`
-        );
-        if (timerRef.current) {
-          clearTimeout(timerRef.current);
-        }
-      }
-    } else {
+  // Re-subscribe when devices change
+  useEffect(() => {
+    if (client && mqttConnected) {
+      subscribeToActiveDevices(client);
+    }
+  }, [client, mqttConnected, subscribeToActiveDevices]);
+
+  useEffect(() => {
+    if (!mqttConnected || devicesLoading || currentDevice) return;
+
+    const firstActiveDevice = storedDevices.find(device => device.active);
+    if (firstActiveDevice) {
+      setCurrentDevice(firstActiveDevice);
+    }
+  }, [currentDevice, devicesLoading, mqttConnected, storedDevices]);
+
+  const handlePumpControl = start => {
+    if (!client || !client.isConnected() || !isDeviceAvailable()) {
+      sendPushNotification('❌ Command Failed', 'Device not available');
+      return;
+    }
+
+    const targetTopic = buildTopic(currentDevice.id, 'pump_trigger');
+
+    const message = new Paho.Message(start ? duration.toString() : '0');
+    message.destinationName = targetTopic;
+    message.qos = 1;
+    message.retained = false;
+    client.send(message);
+
+    const deviceInfo = ` for device "${currentDevice.id}"`;
+    if (start) {
       sendPushNotification(
-        "❌ Command Failed", 
-        "Unable to send command - device offline"
+        '⏱️ Pump Starting',
+        `Sending start command${deviceInfo} for ${duration} seconds...`
       );
+
+      timerRef.current = setTimeout(() => {
+        setIsRunning(false);
+        setPumpStatus('off');
+        handlePumpStatusChange('off', currentDevice.id);
+      }, duration * 1000);
+    } else {
+      sendPushNotification('🛑 Stopping Pump', `Sending stop command${deviceInfo}...`);
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+      }
     }
   };
 
   const testNotification = async () => {
     await sendPushNotification(
-      "🔔 Test Notification", 
-      "This is a test push notification from BeeGreen Controller"
+      '🔔 Test Notification',
+      'This is a test push notification from BeeGreen Controller'
     );
   };
 
-  const switchDevice = (deviceName) => {
-    setCurrentDevice(deviceName);
+  const switchDevice = (device) => {
+    // DeviceSelector only calls this for selectable devices
+    setCurrentDevice(device);
     // Reset pump status when switching devices
-    setPumpStatus("off");
-    setIsRunning(false);
+    const pumpStatusForDevice = pumpStatusesRef.current[device.id] || 'off';
+    lastPumpStatusRef.current = pumpStatusForDevice;
+    setPumpStatus(pumpStatusForDevice);
+    setIsRunning(pumpStatusForDevice === 'on');
     if (timerRef.current) {
       clearTimeout(timerRef.current);
     }
-    
-    sendPushNotification(
-      "🔄 Device Switched",
-      `Now controlling device: ${deviceName}`
-    );
+
+    sendPushNotification('🔄 Device Switched', `Now controlling device: ${formatDeviceId(device.id)}`);
   };
+
+  const deviceAvailable = isDeviceAvailable();
+  const hasAnyOnlineDevice = storedDevices.some(d => d.active && deviceStatus[d.id] === 'online');
 
   return (
     <SafeAreaView style={styles.container}>
-      <StatusBar barStyle="dark-content" backgroundColor="#f8f9fa" />
-      
+      <StatusBar barStyle='dark-content' backgroundColor='#f8f9fa' />
+
       <ScrollView showsVerticalScrollIndicator={false}>
         <View style={styles.header}>
           <Text style={styles.headerTitle}>BeeGreen Controller</Text>
-          <View style={[styles.statusIndicator, { backgroundColor: isOnline ? '#4CAF50' : '#F44336' }]}>
-            <Text style={styles.statusText}>{isOnline ? "ONLINE" : "OFFLINE"}</Text>
+          <View style={styles.connectionActions}>
+            <TouchableOpacity
+              accessibilityHint='Attempts to reconnect to the MQTT broker'
+              accessibilityLabel='Reconnect MQTT'
+              accessibilityRole='button'
+              disabled={mqttConnected}
+              onPress={reconnect}
+              style={[styles.reconnectButton, mqttConnected && styles.reconnectButtonDisabled]}
+            >
+              <MaterialIcons name='refresh' size={22} color={mqttConnected ? '#CBD5E0' : '#5E72E4'} />
+            </TouchableOpacity>
+            <View
+              style={[styles.statusIndicator, { backgroundColor: mqttConnected ? '#4CAF50' : '#F44336' }]}
+            >
+              <Text style={styles.statusText}>{mqttConnected ? 'CONNECTED' : 'DISCONNECTED'}</Text>
+            </View>
           </View>
         </View>
 
-        {/* Device Selection Card */}
-        {availableDevices.length > 0 && (
-          <View style={styles.card}>
-            <View style={styles.cardHeader}>
-              <MaterialIcons name="devices" size={24} color="#5E72E4" />
-              <Text style={styles.cardTitle}>Available Devices</Text>
-              <Text style={styles.deviceCount}>{availableDevices.length} device(s)</Text>
-            </View>
-            
-            <Text style={styles.deviceLabel}>Current Device:</Text>
-            <Text style={styles.currentDevice}>{currentDevice || "None selected"}</Text>
-            
-            <ScrollView 
-              horizontal 
-              showsHorizontalScrollIndicator={false}
-              style={styles.deviceList}
-            >
-              {availableDevices.map((device, index) => (
-                <TouchableOpacity
-                  key={index}
-                  style={[
-                    styles.deviceButton,
-                    currentDevice === device && styles.deviceButtonActive
-                  ]}
-                  onPress={() => switchDevice(device)}
-                >
-                  <MaterialIcons 
-                    name="device-hub" 
-                    size={20} 
-                    color={currentDevice === device ? 'white' : '#5E72E4'} 
-                  />
-                  <Text style={[
-                    styles.deviceButtonText,
-                    currentDevice === device && styles.deviceButtonTextActive
-                  ]}>
-                    {device}
-                  </Text>
-                </TouchableOpacity>
-              ))}
-            </ScrollView>
+        {/* Device Selection */}
+        <DeviceSelector
+          devices={storedDevices}
+          currentDevice={currentDevice}
+          deviceStatus={deviceStatus}
+          onSelectDevice={switchDevice}
+        />
+
+        {/* Tank Status Indicator */}
+        {currentDevice && (
+          <View style={styles.tankStatusContainer}>
+            <TankIndicator
+              isEmpty={tankStatus[currentDevice.id]}
+              showLabel={true}
+              size="medium"
+            />
           </View>
         )}
 
         <View style={styles.card}>
           <View style={styles.cardHeader}>
-            <MaterialIcons name="opacity" size={24} color="#5E72E4" />
+            <MaterialIcons name='opacity' size={24} color='#5E72E4' />
             <Text style={styles.cardTitle}>
-              Pump Controller {currentDevice ? `(${currentDevice})` : ''}
+              Pump Controller {currentDevice ? `(${formatDeviceId(currentDevice.id)})` : ''}
             </Text>
-            <TouchableOpacity 
-              style={styles.testNotificationButton}
-              onPress={testNotification}
-            >
-              <MaterialIcons name="notifications" size={20} color="#5E72E4" />
+            <TouchableOpacity style={styles.testNotificationButton} onPress={testNotification}>
+              <MaterialIcons name='notifications' size={20} color='#5E72E4' />
             </TouchableOpacity>
           </View>
-          
+
           <View style={styles.statusContainer}>
             <Text style={styles.statusLabel}>Current Status:</Text>
-            <View style={[styles.statusBadge, { backgroundColor: pumpStatus === 'on' ? '#4CAF50' : '#F44336' }]}>
+            <View
+              style={[
+                styles.statusBadge,
+                { backgroundColor: pumpStatus === 'on' ? '#4CAF50' : '#F44336' },
+              ]}
+            >
               <Text style={styles.statusBadgeText}>{pumpStatus.toUpperCase()}</Text>
             </View>
           </View>
@@ -502,45 +425,67 @@ const ControlPage = ({ navigation }) => {
               <Slider
                 style={styles.slider}
                 minimumValue={1}
-                maximumValue={60}
+                maximumValue={300}
                 step={1}
                 value={duration}
                 onValueChange={setDuration}
-                minimumTrackTintColor="#5E72E4"
-                maximumTrackTintColor="#E2E8F0"
-                thumbTintColor="#5E72E4"
+                minimumTrackTintColor='#5E72E4'
+                maximumTrackTintColor='#E2E8F0'
+                thumbTintColor='#5E72E4'
+                disabled={!deviceAvailable}
               />
-              <TouchableOpacity 
-                style={[styles.controlButton, { backgroundColor: '#4CAF50' }]}
+              <TouchableOpacity
+                style={[
+                  styles.controlButton, 
+                  { backgroundColor: deviceAvailable ? '#4CAF50' : '#CBD5E0' }
+                ]}
                 onPress={() => handlePumpControl(true)}
-                disabled={!currentDevice && availableDevices.length > 0}
+                disabled={!deviceAvailable}
               >
                 <Text style={styles.controlButtonText}>
-                  {!currentDevice && availableDevices.length > 0 ? 'SELECT A DEVICE FIRST' : 'START PUMP'}
+                  {devicesLoading 
+                    ? 'LOADING...'
+                    : storedDevices.length === 0 
+                      ? 'NO DEVICES ADDED' 
+                      : !currentDevice 
+                        ? 'SELECT A DEVICE' 
+                        : !deviceAvailable 
+                          ? 'DEVICE UNAVAILABLE'
+                          : 'START PUMP'}
                 </Text>
               </TouchableOpacity>
             </>
           ) : (
-            <TouchableOpacity 
-              style={[styles.controlButton, { backgroundColor: '#F44336' }]}
+            <TouchableOpacity
+              style={[styles.controlButton, { backgroundColor: deviceAvailable ? '#F44336' : '#CBD5E0' }]}
               onPress={() => handlePumpControl(false)}
+              disabled={!deviceAvailable}
             >
               <Text style={styles.controlButtonText}>STOP PUMP</Text>
             </TouchableOpacity>
           )}
 
-          {availableDevices.length === 0 && (
+          {storedDevices.length === 0 && !devicesLoading && (
             <View style={styles.infoBox}>
-              <MaterialIcons name="info" size={20} color="#5E72E4" />
+              <MaterialIcons name='info' size={20} color='#5E72E4' />
               <Text style={styles.infoText}>
-                Waiting for devices to connect... Devices will appear automatically when they send heartbeat messages.
+                No devices added yet. Go to the Device page to add your BeeGreen device.
+              </Text>
+            </View>
+          )}
+
+          {storedDevices.length > 0 && !hasAnyOnlineDevice && !devicesLoading && (
+            <View style={styles.infoBox}>
+              <MaterialIcons name='cloud-off' size={20} color='#F44336' />
+              <Text style={styles.infoText}>
+                All devices are offline. Please check device connectivity.
               </Text>
             </View>
           )}
 
           {!notificationPermission && (
             <View style={styles.notificationWarning}>
-              <MaterialIcons name="warning" size={16} color="#FF9800" />
+              <MaterialIcons name='warning' size={16} color='#FF9800' />
               <Text style={styles.notificationWarningText}>
                 Push notifications not enabled. Please allow notifications in settings.
               </Text>
@@ -558,185 +503,159 @@ const ControlPage = ({ navigation }) => {
 };
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#f8f9fa',
-    paddingHorizontal: 20,
-  },
-  header: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginTop: 20,
-    marginBottom: 30,
-  },
-  headerTitle: {
-    fontSize: 24,
-    fontWeight: '700',
-    color: '#2D3748',
-  },
-  statusIndicator: {
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 20,
-  },
-  statusText: {
-    color: 'white',
-    fontWeight: '600',
-    fontSize: 12,
-  },
   card: {
     backgroundColor: 'white',
     borderRadius: 16,
+    elevation: 3,
+    marginBottom: 20,
     padding: 24,
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 2 },
     shadowOpacity: 0.1,
     shadowRadius: 6,
-    elevation: 3,
-    marginBottom: 20,
   },
   cardHeader: {
-    flexDirection: 'row',
     alignItems: 'center',
+    flexDirection: 'row',
     marginBottom: 20,
   },
   cardTitle: {
+    color: '#2D3748',
+    flex: 1,
     fontSize: 18,
     fontWeight: '600',
-    color: '#2D3748',
     marginLeft: 10,
+  },
+  connectionActions: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 8,
+  },
+  container: {
+    backgroundColor: '#f8f9fa',
     flex: 1,
-  },
-  deviceCount: {
-    fontSize: 12,
-    color: '#718096',
-    fontWeight: '600',
-  },
-  deviceLabel: {
-    fontSize: 14,
-    color: '#718096',
-    marginBottom: 5,
-  },
-  currentDevice: {
-    fontSize: 16,
-    fontWeight: '700',
-    color: '#5E72E4',
-    marginBottom: 15,
-  },
-  deviceList: {
-    marginBottom: 5,
-  },
-  deviceButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#F7FAFC',
-    paddingHorizontal: 15,
-    paddingVertical: 10,
-    borderRadius: 12,
-    marginRight: 10,
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
-  },
-  deviceButtonActive: {
-    backgroundColor: '#5E72E4',
-    borderColor: '#5E72E4',
-  },
-  deviceButtonText: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: '#5E72E4',
-    marginLeft: 8,
-  },
-  deviceButtonTextActive: {
-    color: 'white',
-  },
-  testNotificationButton: {
-    padding: 8,
-    borderRadius: 8,
-    backgroundColor: '#F7FAFC',
-  },
-  statusContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 25,
-  },
-  statusLabel: {
-    fontSize: 16,
-    color: '#718096',
-    marginRight: 10,
-  },
-  statusBadge: {
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 20,
-  },
-  statusBadgeText: {
-    color: 'white',
-    fontWeight: '600',
-    fontSize: 14,
-  },
-  durationLabel: {
-    fontSize: 16,
-    color: '#4A5568',
-    marginBottom: 10,
-    textAlign: 'center',
-  },
-  slider: {
-    width: '100%',
-    height: 40,
-    marginBottom: 25,
+    paddingHorizontal: 20,
   },
   controlButton: {
-    paddingVertical: 15,
-    borderRadius: 12,
     alignItems: 'center',
+    borderRadius: 12,
+    paddingVertical: 15,
   },
   controlButtonText: {
     color: 'white',
-    fontWeight: '700',
     fontSize: 16,
+    fontWeight: '700',
   },
-  infoBox: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#F0F9FF',
-    padding: 15,
-    borderRadius: 8,
-    marginTop: 15,
-  },
-  infoText: {
-    color: '#0369A1',
-    fontSize: 12,
-    marginLeft: 10,
-    flex: 1,
-  },
-  notificationWarning: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#FFF3E0',
-    padding: 12,
-    borderRadius: 8,
-    marginTop: 15,
-  },
-  notificationWarningText: {
-    color: '#E65100',
-    fontSize: 12,
-    marginLeft: 8,
-    flex: 1,
+  durationLabel: {
+    color: '#4A5568',
+    fontSize: 16,
+    marginBottom: 10,
+    textAlign: 'center',
   },
   footer: {
     alignItems: 'center',
     marginBottom: 20,
   },
-  footerText: {
-    color: '#A0AEC0',
-    fontSize: 12,
-  },
   footerSubText: {
     color: '#CBD5E0',
     fontSize: 10,
     marginTop: 5,
+  },
+  footerText: {
+    color: '#A0AEC0',
+    fontSize: 12,
+  },
+  header: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    marginBottom: 30,
+    marginTop: 20,
+  },
+  headerTitle: {
+    color: '#2D3748',
+    fontSize: 24,
+    fontWeight: '700',
+  },
+  infoBox: {
+    alignItems: 'center',
+    backgroundColor: '#F0F9FF',
+    borderRadius: 8,
+    flexDirection: 'row',
+    marginTop: 15,
+    padding: 15,
+  },
+  infoText: {
+    color: '#0369A1',
+    flex: 1,
+    fontSize: 12,
+    marginLeft: 10,
+  },
+  notificationWarning: {
+    alignItems: 'center',
+    backgroundColor: '#FFF3E0',
+    borderRadius: 8,
+    flexDirection: 'row',
+    marginTop: 15,
+    padding: 12,
+  },
+  notificationWarningText: {
+    color: '#E65100',
+    flex: 1,
+    fontSize: 12,
+    marginLeft: 8,
+  },
+  reconnectButton: {
+    padding: 4,
+  },
+  reconnectButtonDisabled: {
+    opacity: 0.5,
+  },
+  slider: {
+    height: 40,
+    marginBottom: 25,
+    width: '100%',
+  },
+  statusBadge: {
+    borderRadius: 20,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  statusBadgeText: {
+    color: 'white',
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  statusContainer: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    marginBottom: 25,
+  },
+  statusIndicator: {
+    borderRadius: 20,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  statusLabel: {
+    color: '#718096',
+    fontSize: 16,
+    marginRight: 10,
+  },
+  statusText: {
+    color: 'white',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  tankStatusContainer: {
+    marginHorizontal: 16,
+    marginTop: 12,
+    marginBottom: 12,
+    alignItems: 'flex-start',
+  },
+  testNotificationButton: {
+    backgroundColor: '#F7FAFC',
+    borderRadius: 8,
+    padding: 8,
   },
 });
 

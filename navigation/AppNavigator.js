@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { ActivityIndicator, View } from "react-native";
 import { NavigationContainer } from "@react-navigation/native";
 import { createDrawerNavigator } from "@react-navigation/drawer";
 import * as SecureStore from "expo-secure-store";
@@ -14,37 +15,63 @@ const Drawer = createDrawerNavigator();
 
 const AppNavigator = () => {
   const [isReady, setIsReady] = useState(false);
-  const [initialRoute, setInitialRoute] = useState(null);
-  const [hasAccount, setHasAccount] = useState(false);
+  const [savedConfig, setSavedConfig] = useState(null);
+  const [, setTokenExpirationTick] = useState(0);
 
   useEffect(() => {
     const checkConfig = async () => {
       const config = await SecureStore.getItemAsync("config");
       if (config) {
-        setHasAccount(true);
-        setInitialRoute("Device Add"); // Default to Device Page
-      } else {
-        setHasAccount(false);
-        setInitialRoute("Login"); // Show Login if no account
+        try {
+          setSavedConfig(JSON.parse(config));
+        } catch (error) {
+          console.error("Unable to read saved login configuration:", error);
+        }
       }
       setIsReady(true);
     };
 
-    checkConfig();
+    checkConfig().catch(error => {
+      console.error("Unable to load saved login configuration:", error);
+      setIsReady(true);
+    });
   }, []);
 
+  const tokenExpiresAt = Number(savedConfig?.tokenExpiresAt);
+  useEffect(() => {
+    const timeUntilExpiration = tokenExpiresAt - Date.now();
+    if (!Number.isFinite(tokenExpiresAt) || timeUntilExpiration <= 0) {
+      return undefined;
+    }
+
+    const timer = setTimeout(() => setTokenExpirationTick(Date.now()), timeUntilExpiration);
+    return () => clearTimeout(timer);
+  }, [tokenExpiresAt]);
+
+  const hasValidToken = Boolean(
+    savedConfig?.accessToken && tokenExpiresAt > Date.now()
+  );
+  const hasValidSession = hasValidToken;
+
   if (!isReady) {
-    return null; // Show a loading screen or splash screen
+    return (
+      <View style={{ flex: 1, justifyContent: "center", alignItems: "center", backgroundColor: "#2E8B57" }}>
+        <ActivityIndicator color="white" />
+      </View>
+    );
   }
 
   return (
     <NavigationContainer>
-      <Drawer.Navigator initialRouteName={initialRoute}>
-        {hasAccount ? (
+      <Drawer.Navigator
+        key={hasValidSession ? "signed-in" : "signed-out"}
+        initialRouteName={hasValidSession ? "Devices" : "Login"}
+      >
+        {hasValidSession ? (
           <>
 		  
 		    <Drawer.Screen
-              name="Device Add"
+              name="Devices"
               component={DevicePage}
               options={{
                 drawerIcon: ({ color, size }) => (
@@ -74,24 +101,33 @@ const AppNavigator = () => {
             
             <Drawer.Screen
               name="Account Info"
-              component={AccountInfoPage}
               options={{
                 drawerIcon: ({ color, size }) => (
                   <MaterialIcons name="account-circle" size={size} color={color} />
                 ),
               }}
-            />
+            >
+              {screenProps => (
+                <AccountInfoPage
+                  {...screenProps}
+                  onLogout={() => setSavedConfig(null)}
+                />
+              )}
+            </Drawer.Screen>
           </>
         ) : (
           <Drawer.Screen
             name="Login"
-            component={LoginPage}
             options={{
               drawerIcon: ({ color, size }) => (
                 <MaterialIcons name="login" size={size} color={color} />
               ),
             }}
-          />
+          >
+            {screenProps => (
+              <LoginPage {...screenProps} onAuthenticated={setSavedConfig} />
+            )}
+          </Drawer.Screen>
         )}
       </Drawer.Navigator>
     </NavigationContainer>

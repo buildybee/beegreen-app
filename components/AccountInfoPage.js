@@ -1,53 +1,84 @@
-import React, { useState, useEffect } from "react";
-import { View, StyleSheet, SafeAreaView, Text, TouchableOpacity } from "react-native";
-import { MaterialIcons } from "@expo/vector-icons";
-import * as SecureStore from "expo-secure-store";
+import React, { useCallback } from 'react';
+import { View, StyleSheet, SafeAreaView, Text, TouchableOpacity, Alert } from 'react-native';
+import { MaterialIcons } from '@expo/vector-icons';
+import { useAuth } from '../services/auth';
+import { useMqtt } from '../services/mqtt';
 
-const AccountInfoPage = ({ navigation }) => {
-  const [savedData, setSavedData] = useState(null);
+const AccountInfoPage = ({ onLogout }) => {
+  // Get config and logout from auth context
+  const { config, logout } = useAuth();
+  const { disconnect } = useMqtt();
 
-  useEffect(() => {
-    const fetchSavedData = async () => {
-      const config = await SecureStore.getItemAsync("config");
-      if (config) {
-        const parsedConfig = JSON.parse(config);
-        setSavedData(parsedConfig);
-      }
-    };
+  /**
+   * Perform logout - clears auth state and navigates to login automatically
+   */
+  const handleLogout = useCallback(async () => {
+    try {
+      disconnect();
+      await logout();
+      onLogout();
+    } catch (error) {
+      console.error('Unable to log out:', error);
+      Alert.alert('Error', 'Failed to logout. Please try again.');
+    }
+  }, [disconnect, logout, onLogout]);
 
-    fetchSavedData();
-  }, []);
-
-  const handleDelete = async () => {
-    // Delete the saved data
-    await SecureStore.deleteItemAsync("config");
-
-    // Clear the savedData state
-    setSavedData(null);
-  };
+  /**
+   * Show confirmation dialog before logout
+   */
+  const handleLogoutPress = useCallback(() => {
+    Alert.alert(
+      'Logout',
+      'Are you sure you want to logout? This will remove your saved MQTT credentials.',
+      [
+        {
+          text: 'Cancel',
+          style: 'cancel',
+        },
+        {
+          text: 'Logout',
+          style: 'destructive',
+          onPress: handleLogout,
+        },
+      ],
+      { cancelable: true }
+    );
+  }, [handleLogout]);
 
   return (
     <SafeAreaView style={styles.container}>
-      {savedData ? (
-        <View style={styles.savedDataContainer}>
-          <Text style={styles.savedDataText}>
-            MQTT User: {savedData.mqttUser}
-          </Text>
-          <Text style={styles.savedDataText}>
-            MQTT Server: {savedData.mqttServer}
-          </Text>
-          <Text style={styles.savedDataText}>
-            MQTT Port: {savedData.mqttPort}
-          </Text>
+      {config ? (
+        <View style={styles.contentContainer}>
+          {/* Account Info Card */}
+          <View style={styles.infoCard}>
+            <Text style={styles.cardTitle}>Account Information</Text>
+
+            <View style={styles.infoRow}>
+              <MaterialIcons name='person' size={20} color='#2E8B57' />
+              <Text style={styles.infoLabel}>MQTT User:</Text>
+              <Text style={styles.infoValue}>{config.mqttUser}</Text>
+            </View>
+
+            <View style={styles.infoRow}>
+              <MaterialIcons name='dns' size={20} color='#2E8B57' />
+              <Text style={styles.infoLabel}>Server:</Text>
+              <Text style={styles.infoValue}>{config.mqttServer}</Text>
+            </View>
+          </View>
+
+          {/* Logout Button */}
           <TouchableOpacity
-            style={styles.deleteButton}
-            onPress={handleDelete}
+            style={styles.logoutButton}
+            onPress={handleLogoutPress}
+            activeOpacity={0.8}
           >
-            <MaterialIcons name="delete" size={24} color="red" />
+            <MaterialIcons name='logout' size={22} color='#fff' />
+            <Text style={styles.logoutButtonText}>Logout</Text>
           </TouchableOpacity>
         </View>
       ) : (
         <View style={styles.placeholderContainer}>
+          <MaterialIcons name='account-circle' size={64} color='rgba(255,255,255,0.5)' />
           <Text style={styles.placeholderText}>No account information found.</Text>
         </View>
       )}
@@ -56,37 +87,85 @@ const AccountInfoPage = ({ navigation }) => {
 };
 
 const styles = StyleSheet.create({
+  cardTitle: {
+    color: '#2E8B57',
+    fontSize: 18,
+    fontWeight: 'bold',
+    marginBottom: 20,
+    textAlign: 'center',
+  },
   container: {
+    alignItems: 'center',
+    backgroundColor: '#2E8B57',
     flex: 1,
-    backgroundColor: "#228B22",
-    alignItems: "center",
-    justifyContent: "center",
+    justifyContent: 'center',
+    padding: 20,
   },
-  savedDataContainer: {
+  contentContainer: {
+    alignItems: 'center',
+    width: '100%',
+  },
+  infoCard: {
+    backgroundColor: '#fff',
+    borderRadius: 12,
+    elevation: 4,
+    padding: 20,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.2,
+    shadowRadius: 4,
+    width: '90%',
+  },
+  infoLabel: {
+    color: '#666',
+    fontSize: 14,
+    marginLeft: 8,
+    minWidth: 70,
+  },
+  infoRow: {
+    alignItems: 'center',
+    borderBottomColor: '#eee',
+    borderBottomWidth: 1,
+    flexDirection: 'row',
+    paddingVertical: 12,
+  },
+  infoValue: {
+    color: '#333',
+    flex: 1,
+    fontSize: 14,
+    fontWeight: '500',
+    textAlign: 'right',
+  },
+  logoutButton: {
+    alignItems: 'center',
+    backgroundColor: '#d9534f',
+    borderRadius: 8,
+    elevation: 2,
+    flexDirection: 'row',
+    justifyContent: 'center',
     marginTop: 30,
-    width: "80%",
-    backgroundColor: "#fff",
-    padding: 15,
-    borderRadius: 5,
-    position: "relative", // For positioning the delete button
+    paddingHorizontal: 30,
+    paddingVertical: 14,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.2,
+    shadowRadius: 2,
+    width: '90%',
   },
-  savedDataText: {
+  logoutButtonText: {
+    color: '#fff',
     fontSize: 16,
-    marginBottom: 10,
-    color: "#000",
-  },
-  deleteButton: {
-    position: "absolute",
-    top: 10,
-    right: 10,
+    fontWeight: '600',
+    marginLeft: 10,
   },
   placeholderContainer: {
-    alignItems: "center",
+    alignItems: 'center',
   },
   placeholderText: {
-    fontSize: 18,
-    color: "#fff",
-    textAlign: "center",
+    color: 'rgba(255,255,255,0.8)',
+    fontSize: 16,
+    marginTop: 12,
+    textAlign: 'center',
   },
 });
 

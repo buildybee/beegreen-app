@@ -7,314 +7,227 @@ import {
   TextInput, 
   TouchableOpacity, 
   Alert, 
-  Modal, 
   ScrollView,
   ActivityIndicator,
-  Linking,
   KeyboardAvoidingView,
   Platform
 } from "react-native";
-import { MaterialIcons } from "@expo/vector-icons";
 import * as SecureStore from "expo-secure-store";
-import * as Network from "expo-network";
-import Paho from "paho-mqtt";
-import Constants from "expo-constants";
+import { useMqtt } from "../services/mqtt";
+import { logApiFailure, logApiRequest, logApiResponse } from "../services/apiLogging";
 
-const LoginPage = ({ navigation }) => {
-  // MQTT Connection States
-  const [mqttUser, setMqttUser] = useState('');
+const API_BASE_URL = "https://185.187.170.228/api";
+const MQTT_SERVER = "185.187.170.228";
+const MQTT_TLS_PORT = "8883";
+const ACCESS_TOKEN_LIFETIME_MS = 24 * 60 * 60 * 1000;
+const DEVICES_STORAGE_KEY = "beegreen_devices";
+
+const loginApiFetch = async (url, options) => {
+  logApiRequest("LoginPage", url, options);
+  try {
+    const response = await fetch(url, options);
+    await logApiResponse("LoginPage", url, response);
+    return response;
+  } catch (error) {
+    logApiFailure("LoginPage", url, error);
+    throw error;
+  }
+};
+
+const readResponseData = async response => {
+  const responseText = await response.text();
+  if (!responseText) return {};
+
+  let responseData;
+  try {
+    responseData = JSON.parse(responseText);
+  } catch (error) {
+    if (response.ok) {
+      throw new Error("The server returned an invalid response.");
+    }
+    return {};
+  }
+
+  if (!responseData || typeof responseData !== "object" || Array.isArray(responseData)) {
+    if (response.ok) {
+      throw new Error("The server returned an invalid response.");
+    }
+    return {};
+  }
+  return responseData;
+};
+
+const LoginPage = ({ onAuthenticated }) => {
+  const [LoginUser, setLoginUser] = useState('');
   const [isConnecting, setIsConnecting] = useState(false);
-  const [mqttServer, setMqttServer] = useState('');
-  const [mqttPort, setMqttPort] = useState('8884');
-  const [mqttPassword, setMqttPassword] = useState('');
-  
-  // WiFi Configuration States
-  const [showAddDevice, setShowAddDevice] = useState(false);
-  const [showWifiModal, setShowWifiModal] = useState(false);
-  const [wifiNetworks, setWifiNetworks] = useState([]);
-  const [selectedWifi, setSelectedWifi] = useState(null);
-  const [wifiSSID, setWifiSSID] = useState('');
-  const [wifiPassword, setWifiPassword] = useState('');
-  const [showWifiForm, setShowWifiForm] = useState(false);
-  const [isSaving, setIsSaving] = useState(false);
-  const [isScanning, setIsScanning] = useState(false);
-  
+  const mqttServer = MQTT_SERVER;
+  const mqttPort = MQTT_TLS_PORT;
+  const [LoginPassword, setLoginPassword] = useState('');
+  const [isRegistering, setIsRegistering] = useState(false);
   const [showMqttPassword, setShowMqttPassword] = useState(false);
-  const [showWifiPassword, setShowWifiPassword] = useState(false);
-
-  // Enhanced fetch with Android compatibility
-  const deviceFetch = async (url, options = {}) => {
-    try {
-      // Try regular fetch first
-      const response = await fetch(url, {
-        ...options,
-        timeout: 10000,
-        headers: {
-          ...options.headers,
-          'Connection': 'close'
-        }
-      });
-      return response;
-    } catch (error) {
-      console.log('Standard fetch failed, trying XMLHttpRequest');
-      return new Promise((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        xhr.timeout = 10000;
-        xhr.open(options.method || 'GET', url);
-        
-        xhr.onload = () => {
-          resolve({
-            ok: xhr.status >= 200 && xhr.status < 300,
-            status: xhr.status,
-            json: () => Promise.resolve(JSON.parse(xhr.responseText)),
-            text: () => Promise.resolve(xhr.responseText)
-          });
-        };
-        
-        xhr.onerror = () => reject(new Error("Network request failed"));
-        xhr.ontimeout = () => reject(new Error("Request timed out"));
-        
-        if (options.headers) {
-          Object.entries(options.headers).forEach(([key, value]) => {
-            xhr.setRequestHeader(key, value);
-          });
-        }
-        
-        xhr.send(options.body);
-      });
-    }
-  };
-
-  const checkDeviceConnection = async () => {
-    try {
-      // Check if connected to WiFi
-      const { isConnected } = await Network.getNetworkStateAsync();
-      if (!isConnected) {
-        Alert.alert("Verify if your Mobile Data is disbaled");
-        Alert.alert(
-          "Not Connected",
-          "Please connect to your BeeGreen's WiFi network first",
-          [
-            { text: 'Open WiFi Settings', onPress: () => Linking.openSettings() },
-            { text: 'OK' }
-          ]
-        );
-        return false;
-      }
-
-      // Verify we're on the right network (192.168.4.x)
-      const ip = await Network.getIpAddressAsync();
-      if (!ip.startsWith('192.168.4.')) {
-        Alert.alert(
-          "Wrong Network",
-          `Connect to BeeGreen's WiFi network (current IP: ${ip})`,
-          [
-            { text: 'Open WiFi Settings', onPress: () => Linking.openSettings() },
-            { text: 'OK' }
-          ]
-        );
-        return false;
-      }
-
-      // Test if device is responding
-      try {
-        const ping = await deviceFetch('http://192.168.4.1', { method: 'HEAD' });
-        if (!ping.ok) throw new Error("Device not responding");
-        return true;
-      } catch (pingError) {
-        throw new Error("Device not reachable. Please ensure it's powered on");
-      }
-    } catch (error) {
-      Alert.alert("Connection Error", error.message);
-      return false;
-    }
-  };
+  const { connectWithConfig } = useMqtt();
 
   const handleLogin = async () => {
-    if (!mqttUser || !mqttPassword || !mqttServer || !mqttPort) {
-      Alert.alert("Error", "Please fill in all fields.");
+    const userEntered = LoginUser;
+    const pwdEntered = LoginPassword;
+    if (!userEntered || !pwdEntered) {
+      Alert.alert("Error", "Enter your username and password.");
+      return;
+    }
+
+    if (isRegistering && pwdEntered.length < 12) {
+      Alert.alert("Error", "Your password must be at least 12 characters.");
       return;
     }
 
     setIsConnecting(true);
-
     try {
-      const mqttClient = new Paho.Client(
-        mqttServer,
-        Number(mqttPort),
-        "clientId-" + Math.random().toString(16).substr(2, 8)
+      const response = await loginApiFetch(
+        `${API_BASE_URL}/auth/${isRegistering ? "register" : "login"}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ "username": userEntered, "password": pwdEntered }),
+        }
       );
+      const expectedStatus = isRegistering ? 201 : 200;
+      // responseData has 2 fields ex: {"access_token":"<jwt>","username":"alice_01"}
+      const responseData = await readResponseData(response);
 
-      await new Promise((resolve, reject) => {
-        mqttClient.onConnectionLost = (responseObject) => {
-          reject(new Error(responseObject.errorMessage));
-        };
+      if (!response.ok || response.status !== expectedStatus) {
+        throw new Error(
+          responseData.detail ||
+          responseData.error ||
+          responseData.msg ||
+          responseData.message ||
+          `Request failed with status ${response.status}.`
+        );
+      }
+      if (isRegistering) {
+        setIsRegistering(false);
+        Alert.alert(
+          "Account created",
+          "Your account is ready. Sign in with your username and password."
+        );
+        return;
+      }
 
-        mqttClient.connect({
-          userName: mqttUser,
-          password: mqttPassword,
-          useSSL: true,
-          onSuccess: resolve,
-          onFailure: reject,
-          timeout: 10
-        });
-      });
+      if (typeof responseData.access_token !== "string" || !responseData.access_token) {
+        throw new Error("The login response did not include an access token.");
+      }
 
-      console.log("Connected to MQTT broker");
-      setShowAddDevice(false);
-      
+      const mqttSetupResponse = await loginApiFetch(
+        `${API_BASE_URL}/device-setups`,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${responseData.access_token}` },
+        }
+      );
+      const mqttSetupData = await readResponseData(mqttSetupResponse);
+      if (!mqttSetupResponse.ok) {
+        throw new Error(
+          mqttSetupData.detail ||
+          mqttSetupData.error ||
+          mqttSetupData.message ||
+          `Unable to create MQTT setup (status ${mqttSetupResponse.status}).`
+        );
+      }
+
+      const setupId = mqttSetupData.setup_id;
+      const mqttSetupUsername = mqttSetupData.mqtt_username;
+      const mqttSetupPassword = mqttSetupData.mqtt_password;
+      const setupExpiresIn = Number(mqttSetupData.expires_in);
+      if (
+        typeof setupId !== "string" ||
+        !setupId.trim() ||
+        typeof mqttSetupUsername !== "string" ||
+        !mqttSetupUsername.trim() ||
+        typeof mqttSetupPassword !== "string" ||
+        !mqttSetupPassword ||
+        !Number.isFinite(setupExpiresIn) ||
+        setupExpiresIn <= 0
+      ) {
+        throw new Error("The server returned incomplete MQTT setup credentials.");
+      }
+
+      const existingConfig = await SecureStore.getItemAsync("config");
+      const priorConfig = existingConfig ? JSON.parse(existingConfig) : {};
       const config = {
-        mqttServer,
-        mqttPort, 
-        mqttUser,
-        mqttPassword,
-        deviceAdded: false,
-        schedulerSet: false,
-      };
-      
-      await SecureStore.setItemAsync("config", JSON.stringify(config));
-      Alert.alert("Success", "MQTT configuration saved successfully!");
-      Alert.alert("Close and Reopen BeeGreen app");
-    } catch (error) {
-      console.error("Connection error:", error);
-      Alert.alert("Error", `Failed to connect to MQTT broker: ${error.message}`);
-    } finally {
-      setIsConnecting(false);
-    }
-  };
-
-  const scanWifiNetworks = async () => {
-    try {
-      setIsScanning(true);
-      
-      if (!(await checkDeviceConnection())) return;
-
-      // First try the standard endpoint
-      let response = await deviceFetch('http://192.168.4.1/wifiscan');
-      let data = await response.text(); // Get raw response first
-      
-      // Try to parse as JSON, fallback to plain text
-      try {
-        data = JSON.parse(data);
-      } catch (e) {
-        console.log('Response not JSON, trying alternative endpoints');
-        
-        // Try common alternative endpoints
-        const endpoints = [
-          'http://192.168.4.1/scan',
-          'http://192.168.4.1/wifiscan',
-          'http://192.168.4.1/wifi-scan'
-        ];
-        
-        for (const endpoint of endpoints) {
-          try {
-            response = await deviceFetch(endpoint);
-            data = await response.json();
-            break; // Exit loop if successful
-          } catch (err) {
-            console.log(`Failed on ${endpoint}`, err);
-          }
-        }
-      }
-
-      console.log('Final scan response:', data);
-      
-      // Handle different response formats
-      if (typeof data === 'string') {
-        // If response is plain text, try to extract networks
-        const networks = data.split('\n')
-          .filter(line => line.includes('SSID:'))
-          .map(line => {
-            const ssid = line.replace('SSID:', '').trim();
-            return { ssid, rssi: -50 }; // Default signal strength
-          });
-        
-        if (networks.length > 0) {
-          setWifiNetworks(networks);
-          setShowWifiModal(true);
-          return;
-        }
-        throw new Error("No networks found in text response");
-      }
-      else if (Array.isArray(data)) {
-        // Handle array response format
-        setWifiNetworks(data);
-        setShowWifiModal(true);
-      }
-      else if (data.networks) {
-        // Handle object with networks property
-        setWifiNetworks(data.networks);
-        setShowWifiModal(true);
-      }
-      else {
-        throw new Error("Unexpected response format");
-      }
-    } catch (error) {
-      console.error('WiFi Scan Error:', error);
-      Alert.alert(
-        "Scan Failed",
-        error.message.includes("No networks")
-          ? "No WiFi networks found. Please ensure:\n\n1. Your device has WiFi capability\n2. There are networks in range\n3. The device firmware supports scanning"
-          : error.message
-      );
-    } finally {
-      setIsScanning(false);
-    }
-  };
-
-  const handleWifiSelect = (wifi) => {
-    setSelectedWifi(wifi);
-    setWifiSSID(wifi.ssid);
-    setShowWifiForm(true);
-  };
-
-  const saveWifiCredentials = async () => {
-    try {
-      setIsSaving(true);
-      
-      if (!(await checkDeviceConnection())) return;
-
-      const formData = new URLSearchParams();
-      formData.append('s', wifiSSID);
-      formData.append('p', wifiPassword);
-      formData.append('mqtt_server', mqttServer);
-      formData.append('mqtt_port', '8883');
-      formData.append('username', mqttUser);
-      formData.append('password', mqttPassword);
-
-      const response = await deviceFetch('http://192.168.4.1/wifisave', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: formData.toString()
-      });
-
-      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
-
-      const responseData = await response.text();
-      console.log('WiFi save response:', responseData);
-
-      await SecureStore.setItemAsync("config", JSON.stringify({
+        ...priorConfig,
+        username: responseData.username || userEntered,
+        accessToken: responseData.access_token,
+        tokenExpiresAt: Date.now() + ACCESS_TOKEN_LIFETIME_MS,
         mqttServer,
         mqttPort,
-        mqttUser,
-        mqttPassword,
-        deviceAdded: true,
-        wifiSSID,
-        wifiPassword,
-        schedulerSet: false,
-      }));
+        mqttUser: userEntered,
+        mqttPassword: pwdEntered,
+        mqttAuthType: 'human',
+        mqttSetupUsername,
+        mqttSetupPassword,
+        mqttSetupId: setupId,
+        mqttSetupExpiresAt: Date.now() + setupExpiresIn * 1000,
+        mqttSetupStatus: 'pending',
+      };
 
-      Alert.alert("Success", `WiFi credentials saved for ${wifiSSID}`);
-      setShowWifiForm(false);
-      setShowWifiModal(false);
-      setShowAddDevice(false);
+      await SecureStore.setItemAsync("config", JSON.stringify(config));
+      void connectWithConfig(config).catch(error => {
+        console.warn("MQTT connection unavailable after successful sign-in:", error);
+      });
+
+      // Restore the account's device list, including after an app reinstall.
+      const devicesResponse = await loginApiFetch(`${API_BASE_URL}/devices`, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${responseData.access_token}` },
+      });
+      const devicesData = await readResponseData(devicesResponse);
+      if (!devicesResponse.ok || devicesResponse.status !== 200) {
+        throw new Error(
+          devicesData.detail ||
+          devicesData.error ||
+          devicesData.msg ||
+          devicesData.message ||
+          `Unable to load devices (status ${devicesResponse.status}).`
+        );
+      }
+      const deviceIds = devicesData.devices === null ? [] : devicesData.devices;
+      if (
+        !Array.isArray(deviceIds) ||
+        deviceIds.some(deviceId => typeof deviceId !== "string" || !deviceId.trim())
+      ) {
+        throw new Error("The server returned an invalid device list.");
+      }
+
+      const storedDevicesText = await SecureStore.getItemAsync(DEVICES_STORAGE_KEY);
+      const storedDevices = storedDevicesText ? JSON.parse(storedDevicesText) : [];
+      if (
+        !Array.isArray(storedDevices) ||
+        storedDevices.some(
+          device => !device || typeof device !== "object" || Array.isArray(device) ||
+            typeof device.id !== "string"
+        )
+      ) {
+        throw new Error("The saved device list is invalid.");
+      }
+
+      const storedDevicesById = new Map(storedDevices.map(device => [device.id, device]));
+      const restoredDevices = deviceIds.map(deviceId => {
+        const existingDevice = storedDevicesById.get(deviceId);
+        return {
+          ...existingDevice,
+          id: deviceId,
+          name: existingDevice?.name || deviceId,
+          active: existingDevice?.active !== false,
+          firmwareVersion: existingDevice?.firmwareVersion || "unknown",
+        };
+      });
+      await SecureStore.setItemAsync(DEVICES_STORAGE_KEY, JSON.stringify(restoredDevices));
+
+      onAuthenticated(config);
     } catch (error) {
-      console.error('Error saving WiFi credentials:', error);
-      Alert.alert("Error", `Failed to save WiFi credentials: ${error.message}`);
+      console.error("Authentication error:", error);
+      Alert.alert("Error", error.message || "Unable to authenticate.");
     } finally {
-      setIsSaving(false);
+      setIsConnecting(false);
     }
   };
 
@@ -334,28 +247,34 @@ const LoginPage = ({ navigation }) => {
         >
           <View style={styles.signupContainer}>
             <Text style={styles.signupText}>BeeGreen</Text>
-            <Text style={styles.subtitle}>Enter MQTT connection details</Text>
+            <Text style={styles.subtitle}>
+              {isRegistering ? "Create your BeeGreen account" : "Sign in to BeeGreen"}
+            </Text>
+            <Text style={styles.infoText}>
+              MQTT setup credentials are created securely after sign-in and expire after 30 minutes.
+            </Text>
             
             <TextInput
               style={styles.input}
-              placeholder="Enter MQTT User"
+              placeholder="Username"
               placeholderTextColor="#aaa"
-              value={mqttUser}
-              onChangeText={setMqttUser}
+              value={LoginUser}
+              onChangeText={setLoginUser}
               autoCapitalize="none"
+              autoComplete="username"
               returnKeyType="next"
             />
             
-            {/* MQTT Password with Show/Hide */}
             <View style={styles.passwordContainer}>
               <TextInput
                 style={[styles.input, styles.passwordInput]}
-                placeholder="Enter MQTT Password"
+                placeholder="Password"
                 placeholderTextColor="#aaa"
-                value={mqttPassword}
-                onChangeText={setMqttPassword}
-                secureTextEntry={!showMqttPassword}
+                value={LoginPassword}
+                onChangeText={setLoginPassword}
+                secureTextEntry={!LoginPassword}
                 autoCapitalize="none"
+                autoComplete={isRegistering ? "new-password" : "current-password"}
                 returnKeyType="next"
               />
               <TouchableOpacity 
@@ -368,16 +287,6 @@ const LoginPage = ({ navigation }) => {
               </TouchableOpacity>
             </View>
             
-            <TextInput
-              style={styles.input}
-              placeholder="Enter MQTT Server"
-              placeholderTextColor="#aaa"
-              value={mqttServer}
-              onChangeText={setMqttServer}
-              autoCapitalize="none"
-              returnKeyType="next"
-            />
-            
             <TouchableOpacity 
               style={styles.signupButton} 
               onPress={handleLogin}
@@ -387,136 +296,24 @@ const LoginPage = ({ navigation }) => {
               {isConnecting ? (
                 <ActivityIndicator color="white" />
               ) : (
-                <Text style={styles.signupButtonText}>Connect</Text>
+                <Text style={styles.signupButtonText}>
+                  {isRegistering ? "Create Account" : "Sign In"}
+                </Text>
               )}
             </TouchableOpacity>
 
-            {showAddDevice && (
-              <TouchableOpacity 
-                style={[styles.signupButton, { backgroundColor: '#4CAF50', marginTop: 20 }]} 
-                onPress={scanWifiNetworks}
-                activeOpacity={0.8}
-                disabled={isScanning}
-              >
-                {isScanning ? (
-                  <ActivityIndicator color="white" />
-                ) : (
-                  <Text style={styles.signupButtonText}>ADD DEVICE</Text>
-                )}
-              </TouchableOpacity>
-            )}
+            <TouchableOpacity
+              style={styles.modeButton}
+              onPress={() => setIsRegistering(!isRegistering)}
+              disabled={isConnecting}
+            >
+              <Text style={styles.modeButtonText}>
+                {isRegistering ? "Already have an account? Sign in" : "New to BeeGreen? Create an account"}
+              </Text>
+            </TouchableOpacity>
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
-
-      {/* WiFi Networks Modal */}
-      <Modal
-        visible={showWifiModal}
-        animationType="slide"
-        transparent={true}
-        onRequestClose={() => setShowWifiModal(false)}
-      >
-        <View style={styles.modalContainer}>
-          <View style={styles.modalContent}>
-            <Text style={styles.modalTitle}>Available WiFi Networks</Text>
-            <ScrollView style={styles.wifiList}>
-              {wifiNetworks.length > 0 ? (
-                wifiNetworks.map((wifi, index) => (
-                  <TouchableOpacity
-                    key={index}
-                    style={styles.wifiItem}
-                    onPress={() => handleWifiSelect(wifi)}
-                  >
-                    <Text style={styles.wifiText}>
-                      {wifi.ssid} (Signal: {wifi.rssi} dBm)
-                    </Text>
-                    <MaterialIcons name="wifi" size={20} color={
-                      wifi.rssi > -50 ? '#4CAF50' : 
-                      wifi.rssi > -70 ? '#FFC107' : '#F44336'
-                    } />
-                  </TouchableOpacity>
-                ))
-              ) : (
-                <Text style={styles.noNetworksText}>No networks found</Text>
-              )}
-            </ScrollView>
-            <TouchableOpacity
-              style={styles.closeButton}
-              onPress={() => setShowWifiModal(false)}
-            >
-              <Text style={styles.closeButtonText}>Close</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-      </Modal>
-
-      {/* WiFi Credentials Form Modal */}
-      <Modal
-        visible={showWifiForm}
-        animationType="slide"
-        transparent={true}
-        onRequestClose={() => setShowWifiForm(false)}
-      >
-        <View style={styles.modalContainer}>
-          <View style={styles.modalContent}>
-            <Text style={styles.modalTitle}>Enter WiFi Credentials</Text>
-            <Text style={styles.selectedWifiText}>
-              Network: {selectedWifi?.ssid} (Signal: {selectedWifi?.rssi} dBm)
-            </Text>
-            
-            <TextInput
-              style={styles.input}
-              placeholder="WiFi SSID"
-              placeholderTextColor="#aaa"
-              value={wifiSSID}
-              onChangeText={setWifiSSID}
-              editable={false}
-            />
-            
-            <View style={styles.passwordContainer}>
-              <TextInput
-                style={[styles.input, styles.passwordInput]}
-                placeholder="WiFi Password"
-                placeholderTextColor="#aaa"
-                value={wifiPassword}
-                onChangeText={setWifiPassword}
-                secureTextEntry={!showWifiPassword}
-                autoCapitalize="none"
-                color="#333"
-                returnKeyType="done"
-              />
-              <TouchableOpacity 
-                style={styles.eyeButton}
-                onPress={() => setShowWifiPassword(!showWifiPassword)}
-              >
-                <Text style={styles.eyeButtonText}>
-                  {showWifiPassword ? 'HIDE' : 'SHOW'}
-                </Text>
-              </TouchableOpacity>
-            </View>
-            
-            <TouchableOpacity 
-              style={[styles.signupButton, { marginTop: 20 }]} 
-              onPress={saveWifiCredentials}
-              activeOpacity={0.8}
-              disabled={isSaving || !wifiPassword}
-            >
-              {isSaving ? (
-                <ActivityIndicator color="white" />
-              ) : (
-                <Text style={styles.signupButtonText}>Save WiFi Credentials</Text>
-              )}
-            </TouchableOpacity>
-            
-            <TouchableOpacity
-              style={[styles.closeButton, { marginTop: 10 }]}
-              onPress={() => setShowWifiForm(false)}
-            >
-              <Text style={styles.closeButtonText}>Cancel</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-      </Modal>
     </SafeAreaView>
   );
 };
@@ -562,6 +359,13 @@ const styles = StyleSheet.create({
     color: 'rgba(255, 255, 255, 0.8)',
     fontSize: 14,
     marginBottom: 25,
+  },
+  infoText: {
+    color: 'rgba(255, 255, 255, 0.8)',
+    fontSize: 12,
+    lineHeight: 18,
+    marginBottom: 18,
+    textAlign: 'center',
   },
   input: {
     width: '100%',
@@ -613,61 +417,14 @@ const styles = StyleSheet.create({
     fontSize: 16,
     letterSpacing: 0.5,
   },
-  modalContainer: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    backgroundColor: 'rgba(0, 45, 0, 0.5)',
+  modeButton: {
+    padding: 12,
+    marginTop: 8,
   },
-  modalContent: {
-    width: '80%',
-    backgroundColor: 'white',
-    borderRadius: 10,
-    padding: 20,
-    maxHeight: '80%',
-  },
-  modalTitle: {
-    fontSize: 18,
-    fontWeight: 'bold',
-    marginBottom: 15,
-    textAlign: 'center',
-    color: '#333',
-  },
-  selectedWifiText: {
-    textAlign: 'center',
-    marginBottom: 15,
-    color: '#555',
-  },
-  wifiList: {
-    maxHeight: 300,
-    marginBottom: 15,
-  },
-  wifiItem: {
-    padding: 10,
-    borderBottomWidth: 1,
-    borderBottomColor: '#eee',
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-  },
-  wifiText: {
-    fontSize: 16,
-    color: '#333',
-  },
-  noNetworksText: {
-    textAlign: 'center',
-    padding: 10,
-    color: '#777',
-  },
-  closeButton: {
-    backgroundColor: '#f44336',
-    padding: 10,
-    borderRadius: 5,
-    alignItems: 'center',
-  },
-  closeButtonText: {
+  modeButtonText: {
     color: 'white',
-    fontWeight: '600',
+    textAlign: 'center',
+    fontSize: 14,
   },
 });
 
