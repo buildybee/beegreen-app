@@ -17,16 +17,16 @@ import DateTimePicker from '@react-native-community/datetimepicker';
 import Paho from 'paho-mqtt';
 import * as SecureStore from 'expo-secure-store';
 import * as Notifications from 'expo-notifications';
-import { parseArrayPayload, parseStringPayload } from './tools';
+import { parseArrayPayload } from './tools';
 import DeviceSelector from './DeviceSelector';
 import TankIndicator from './TankIndicator';
-import { useDevices } from '../services/devices';
+import { formatDeviceId, useDevices } from '../services/devices';
 import { 
-  subscribeToDevice, 
+  subscribeToDeviceTree, 
   parseDeviceIdFromTopic, 
   parseDeviceStatus as parseStatusPayload,
-  SCHEDULER_TOPICS,
   buildTopic,
+  parseStringPayload,
   useMqtt,
 } from '../services/mqtt';
 
@@ -57,12 +57,10 @@ const SchedulerPage = ({ navigation }) => {
   const [currentDevice, setCurrentDevice] = useState(null); // Now stores device object
   const [isLoading, setIsLoading] = useState(false);
   const [nextRunTimes, setNextRunTimes] = useState({});
-  const [refreshingNextRun, setRefreshingNextRun] = useState(true);
 
   // Refs
   const schedulesRef = useRef({});
   const nextRunTimesRef = useRef({});
-  const refreshingNextRunRef = useRef(false);
   const deviceStatusRef = useRef({});
   const subscribedDevicesRef = useRef(new Set());
   const wasMqttConnectedRef = useRef(false);
@@ -94,7 +92,7 @@ const SchedulerPage = ({ navigation }) => {
   }, [currentDevice, deviceStatus]);
 
   const formatNextRunTime = dateTimeStr => {
-    if (!dateTimeStr || dateTimeStr === 'N/A') {
+    if (dateTimeStr === null || dateTimeStr === undefined || dateTimeStr === 'N/A') {
       return 'N/A';
     }
 
@@ -144,33 +142,6 @@ const SchedulerPage = ({ navigation }) => {
     console.log(`Updated next run time for ${deviceId}: ${timestamp}`);
   };
 
-  // Request next run time from device
-  const requestNextRunTime = () => {
-    if (!client || !client.isConnected() || !currentDevice || !isDeviceAvailable()) {
-      return;
-    }
-
-    setRefreshingNextRun(true);
-    refreshingNextRunRef.current = true;
-
-    try {
-      const message = new Paho.Message('');
-      message.destinationName = buildTopic(currentDevice.id, 'get_next_schedule_due');
-      message.qos = 1;
-      client.send(message);
-
-      setTimeout(() => {
-        if (refreshingNextRunRef.current) {
-          refreshingNextRunRef.current = false;
-          setRefreshingNextRun(false);
-        }
-      }, 3000);
-    } catch (error) {
-      refreshingNextRunRef.current = false;
-      setRefreshingNextRun(false);
-    }
-  };
-
   // Parse schedules from payload array
   const parseSchedulesFromPayload = payloadArray => {
     const schedules = [];
@@ -182,35 +153,43 @@ const SchedulerPage = ({ navigation }) => {
     payloadArray.forEach((item, index) => {
       if (typeof item === 'string') {
         const parts = item.split(':').map(part => part.trim());
-
-        if (parts.length === 5) {
-          schedules.push({
-            index: parseInt(parts[0]) || index,
-            hour: parseInt(parts[1]) || 0,
-            min: parseInt(parts[2]) || 0,
-            dur: parseInt(parts[3]) || 0,
-            dow: parseInt(parts[4]) || 0,
-            en: 1,
-          });
-        } else if (parts.length === 6) {
-          schedules.push({
-            index: parseInt(parts[0]) || index,
-            hour: parseInt(parts[1]) || 0,
-            min: parseInt(parts[2]) || 0,
-            dur: parseInt(parts[3]) || 0,
-            dow: parseInt(parts[4]) || 0,
-            en: 1,
-          });
+        if (parts.some(part => !/^\d+$/.test(part))) {
+          throw new Error(`Invalid schedule entry received: ${item}`);
         }
-      } else if (item && typeof item === 'object') {
+        const fields = parts.map(Number);
+        if (
+          (fields.length !== 5 && fields.length !== 6) ||
+          fields.some(field => !Number.isInteger(field))
+        ) {
+          throw new Error(`Invalid schedule entry received: ${item}`);
+        }
+
+        const [scheduleIndex, hour, min, dur, dow, enabled = 1] = fields;
+        if (
+          scheduleIndex < 0 ||
+          scheduleIndex > 9 ||
+          hour < 0 ||
+          hour > 23 ||
+          min < 0 ||
+          min > 59 ||
+          dur < 0 ||
+          dow < 0 ||
+          dow > 127 ||
+          (enabled !== 0 && enabled !== 1)
+        ) {
+          throw new Error(`Schedule entry is out of range: ${item}`);
+        }
+
         schedules.push({
-          index: item.index !== undefined ? item.index : index,
-          hour: item.hour || item.HOUR || item.h || 0,
-          min: item.min || item.MIN || item.m || 0,
-          dur: item.dur || item.DUR || item.d || item.duration || 0,
-          dow: item.dow || item.DOW || item.w || item.daysofweek || 0,
-          en: 1,
+          index: scheduleIndex,
+          hour,
+          min,
+          dur,
+          dow,
+          en: enabled,
         });
+      } else {
+        throw new Error(`Invalid schedule entry received at position ${index}.`);
       }
     });
 
@@ -290,10 +269,11 @@ const SchedulerPage = ({ navigation }) => {
     
     activeDevices.forEach(device => {
       if (!subscribedDevicesRef.current.has(device.id)) {
-        subscribeToDevice(mqttClient, device.id, SCHEDULER_TOPICS);
+        subscribeToDeviceTree(mqttClient, device.id);
         subscribedDevicesRef.current.add(device.id);
-        // Initialize status as offline until we receive status message
-        updateDeviceStatus(device.id, false);
+        if (deviceStatusRef.current[device.id] === undefined) {
+          updateDeviceStatus(device.id, false);
+        }
       }
     });
   }, [storedDevices, updateDeviceStatus]);
@@ -311,13 +291,17 @@ const SchedulerPage = ({ navigation }) => {
         updateDeviceStatus(deviceId, isOnline);
       }
     }
+    // Only a live heartbeat confirms liveness; retained status is authoritative on reconnect.
+    else if (topic.endsWith('/heartbeat')) {
+      if (deviceId && message.retained !== true) {
+        updateDeviceStatus(deviceId, true);
+      }
+    }
     // Handle next schedule due time
     else if (topic.endsWith('/next_schedule_due')) {
       if (deviceId) {
         const nextRunPayload = parseStringPayload(payload);
         updateNextRunTime(deviceId, nextRunPayload);
-        refreshingNextRunRef.current = false;
-        setRefreshingNextRun(false);
       }
     }
     // Handle schedules response
@@ -356,9 +340,13 @@ const SchedulerPage = ({ navigation }) => {
     else if (topic.endsWith('/tank_empty')) {
       if (deviceId) {
         const payloadStr = parseStringPayload(payload);
-        const isEmpty = payloadStr === '1';
-        setTankStatus(prev => ({ ...prev, [deviceId]: isEmpty }));
-        console.log(`SchedulerPage: Tank status for ${deviceId}: ${isEmpty ? 'EMPTY' : 'NOT EMPTY'}`);
+        if (payloadStr === '0' || payloadStr === '1') {
+          const isEmpty = payloadStr === '1';
+          setTankStatus(prev => ({ ...prev, [deviceId]: isEmpty }));
+          console.log(`SchedulerPage: Tank status for ${deviceId}: ${isEmpty ? 'EMPTY' : 'NOT EMPTY'}`);
+        } else {
+          console.warn(`SchedulerPage: Ignoring invalid tank_empty payload for ${deviceId}.`);
+        }
       }
     }
   }, [updateDeviceStatus]);
@@ -370,13 +358,10 @@ const SchedulerPage = ({ navigation }) => {
   useEffect(() => {
     if (wasMqttConnectedRef.current && !mqttConnected) {
       subscribedDevicesRef.current.clear();
-      Object.keys(deviceStatusRef.current).forEach(deviceId => {
-        updateDeviceStatus(deviceId, false);
-      });
     }
 
     wasMqttConnectedRef.current = mqttConnected;
-  }, [mqttConnected, updateDeviceStatus]);
+  }, [mqttConnected]);
 
   useEffect(() => {
     if (client && mqttConnected) {
@@ -408,6 +393,7 @@ const SchedulerPage = ({ navigation }) => {
       const message = new Paho.Message('');
       message.destinationName = buildTopic(currentDevice.id, 'get_schedules');
       message.qos = 1;
+      message.retained = false;
       client.send(message);
 
       setTimeout(() => {
@@ -433,6 +419,7 @@ const SchedulerPage = ({ navigation }) => {
     const message = new Paho.Message(payload);
     message.destinationName = buildTopic(currentDevice.id, 'set_schedule');
     message.qos = 1;
+    message.retained = false;
     client.send(message);
 
     // Update local state
@@ -461,6 +448,7 @@ const SchedulerPage = ({ navigation }) => {
     const message = new Paho.Message(payload);
     message.destinationName = buildTopic(currentDevice.id, 'set_schedule');
     message.qos = 1;
+    message.retained = false;
     client.send(message);
 
     // Update local state
@@ -497,6 +485,7 @@ const SchedulerPage = ({ navigation }) => {
           const message = new Paho.Message('');
           message.destinationName = buildTopic(device.id, 'get_schedules');
           message.qos = 1;
+          message.retained = false;
           client.send(message);
         } catch (error) {
           console.error('Error requesting schedules:', error);
@@ -597,41 +586,17 @@ const SchedulerPage = ({ navigation }) => {
             />
           </View>
         )}
-        <TouchableOpacity
-          style={[
-            styles.nextRunContainer,
-            refreshingNextRun && styles.nextRunContainerRefreshing,
-          ]}
-          onPress={requestNextRunTime}
-          disabled={refreshingNextRun || !deviceAvailable}
-        >
+        <View style={styles.nextRunContainer}>
           <View style={styles.nextRunIcon}>
-            {refreshingNextRun ? (
-              <MaterialIcons
-                name='refresh'
-                size={20}
-                color='#5E72E4'
-                style={styles.refreshingIcon}
-              />
-            ) : (
-              <MaterialIcons name='schedule' size={18} color='#5E72E4' />
-            )}
+            <MaterialIcons name='schedule' size={18} color='#5E72E4' />
           </View>
           <View style={styles.nextRunTextContainer}>
             <View style={styles.nextRunHeader}>
               <Text style={styles.nextRunLabel}>Next run:</Text>
-              <MaterialIcons
-                name='refresh'
-                size={14}
-                color='#718096'
-                style={styles.refreshIndicator}
-              />
             </View>
-            <Text style={styles.nextRunTime}>
-              {refreshingNextRun ? 'Refreshing...' : formatNextRunTime(nextRunTime)}
-            </Text>
+            <Text style={styles.nextRunTime}>{formatNextRunTime(nextRunTime)}</Text>
           </View>
-        </TouchableOpacity>
+        </View>
 
       {/* Main Content */}
       <ScrollView style={styles.content} showsVerticalScrollIndicator={false}>
@@ -778,7 +743,11 @@ const SchedulerPage = ({ navigation }) => {
             <View style={styles.modalHeader}>
               <View>
                 <Text style={styles.modalTitle}>Edit Schedule</Text>
-                {currentDevice && <Text style={styles.modalSubtitle}>Device: {currentDevice.name}</Text>}
+                {currentDevice && (
+                  <Text style={styles.modalSubtitle}>
+                    Device: {formatDeviceId(currentDevice.id)}
+                  </Text>
+                )}
               </View>
               <TouchableOpacity onPress={() => setModalVisible(false)} style={styles.closeButton}>
                 <MaterialIcons name='close' size={24} color='#4A5568' />
@@ -1101,9 +1070,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 20,
     paddingVertical: 12,
   },
-  nextRunContainerRefreshing: {
-    backgroundColor: '#E6F7FF',
-  },
   nextRunHeader: {
     alignItems: 'center',
     flexDirection: 'row',
@@ -1132,12 +1098,6 @@ const styles = StyleSheet.create({
   },
   refreshButtonDisabled: {
     opacity: 0.5,
-  },
-  refreshIndicator: {
-    opacity: 0.7,
-  },
-  refreshingIcon: {
-    opacity: 0.7,
   },
   saveButton: {
     alignItems: 'center',

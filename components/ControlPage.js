@@ -16,16 +16,15 @@ import Paho from 'paho-mqtt';
 import * as Notifications from 'expo-notifications';
 import DeviceSelector from './DeviceSelector';
 import TankIndicator from './TankIndicator';
-import { useDevices } from '../services/devices';
+import { formatDeviceId, useDevices } from '../services/devices';
 import { 
-  subscribeToDevice, 
+  subscribeToDeviceTree, 
   parseDeviceIdFromTopic, 
   parseDeviceStatus as parseStatusPayload,
-  CONTROLLER_TOPICS,
   buildTopic,
+  parseStringPayload,
   useMqtt,
 } from '../services/mqtt';
-import { parseStringPayload } from './tools';
 
 // Configure notifications handler
 Notifications.setNotificationHandler({
@@ -56,6 +55,7 @@ const ControlPage = ({ navigation }) => {
 
   const timerRef = useRef(null);
   const lastPumpStatusRef = useRef('off');
+  const pumpStatusesRef = useRef({});
   const notificationListener = useRef();
   const responseListener = useRef();
   const deviceStatusRef = useRef({});
@@ -87,9 +87,7 @@ const ControlPage = ({ navigation }) => {
 
   // Register for push notifications
   useEffect(() => {
-    registerForPushNotificationsAsync().then(token => {
-      console.log('Push notifications ready');
-    });
+    registerForPushNotificationsAsync();
 
     notificationListener.current = Notifications.addNotificationReceivedListener(notification => {
       console.log('Notification received:', notification);
@@ -132,14 +130,16 @@ const ControlPage = ({ navigation }) => {
       if (finalStatus !== 'granted') {
         console.log('Failed to get push token for push notification!');
         setNotificationPermission(false);
-        return;
+        return false;
       }
 
       setNotificationPermission(true);
       console.log('Push notification permission granted');
+      return true;
     } catch (error) {
       console.error('Error setting up push notifications:', error);
       setNotificationPermission(false);
+      return false;
     }
   }
 
@@ -168,18 +168,18 @@ const ControlPage = ({ navigation }) => {
     }
   };
 
-  const handlePumpStatusChange = (newStatus, deviceName) => {
+  const handlePumpStatusChange = (newStatus, deviceName, notify = true) => {
     const oldStatus = lastPumpStatusRef.current;
 
     if (newStatus !== oldStatus) {
       lastPumpStatusRef.current = newStatus;
 
-      if (newStatus === 'on') {
+      if (notify && newStatus === 'on') {
         sendPushNotification(
           '🚰 Pump Started',
           `Water pump on ${deviceName || 'device'} is now running for ${duration} seconds`
         );
-      } else if (newStatus === 'off' && oldStatus === 'on') {
+      } else if (notify && newStatus === 'off' && oldStatus === 'on') {
         sendPushNotification(
           '✅ Pump Stopped',
           `Water pump on ${deviceName || 'device'} has been turned off`
@@ -196,10 +196,11 @@ const ControlPage = ({ navigation }) => {
     
     activeDevices.forEach(device => {
       if (!subscribedDevicesRef.current.has(device.id)) {
-        subscribeToDevice(mqttClient, device.id, CONTROLLER_TOPICS);
+        subscribeToDeviceTree(mqttClient, device.id);
         subscribedDevicesRef.current.add(device.id);
-        // Initialize status as offline until we receive status message
-        updateDeviceStatus(device.id, false);
+        if (deviceStatusRef.current[device.id] === undefined) {
+          updateDeviceStatus(device.id, false);
+        }
       }
     });
   }, [storedDevices, updateDeviceStatus]);
@@ -216,27 +217,42 @@ const ControlPage = ({ navigation }) => {
         updateDeviceStatus(deviceId, isOnline);
       }
     }
+    // Only a live heartbeat confirms liveness; retained status is authoritative on reconnect.
+    else if (topic.endsWith('/heartbeat')) {
+      if (deviceId && message.retained !== true) {
+        updateDeviceStatus(deviceId, true);
+      }
+    }
     // Handle pump status messages
     else if (topic.endsWith('/pump_status')) {
       const status = parseStringPayload(message.payloadString).toLowerCase();
-      
-      if (status && deviceId && currentDevice && deviceId === currentDevice.id) {
-        handlePumpStatusChange(status, currentDevice.name);
-        setPumpStatus(status);
-        setIsRunning(status === 'on');
 
-        if (status === 'off' && timerRef.current) {
-          clearTimeout(timerRef.current);
+      if (deviceId && (status === 'on' || status === 'off')) {
+        pumpStatusesRef.current = { ...pumpStatusesRef.current, [deviceId]: status };
+        if (currentDevice && deviceId === currentDevice.id) {
+          handlePumpStatusChange(status, currentDevice.id, message.retained !== true);
+          setPumpStatus(status);
+          setIsRunning(status === 'on');
+
+          if (status === 'off' && timerRef.current) {
+            clearTimeout(timerRef.current);
+          }
         }
+      } else {
+        console.warn(`ControlPage: Ignoring invalid pump_status payload for ${deviceId || topic}.`);
       }
     }
     // Handle tank_empty messages
     else if (topic.endsWith('/tank_empty')) {
       if (deviceId) {
         const payload = parseStringPayload(message.payloadString);
-        const isEmpty = payload === '1';
-        setTankStatus(prev => ({ ...prev, [deviceId]: isEmpty }));
-        console.log(`ControlPage: Tank status for ${deviceId}: ${isEmpty ? 'EMPTY' : 'NOT EMPTY'}`);
+        if (payload === '0' || payload === '1') {
+          const isEmpty = payload === '1';
+          setTankStatus(prev => ({ ...prev, [deviceId]: isEmpty }));
+          console.log(`ControlPage: Tank status for ${deviceId}: ${isEmpty ? 'EMPTY' : 'NOT EMPTY'}`);
+        } else {
+          console.warn(`ControlPage: Ignoring invalid tank_empty payload for ${deviceId}.`);
+        }
       }
     }
   }, [currentDevice, updateDeviceStatus]);
@@ -248,14 +264,11 @@ const ControlPage = ({ navigation }) => {
   useEffect(() => {
     if (wasMqttConnectedRef.current && !mqttConnected) {
       subscribedDevicesRef.current.clear();
-      Object.keys(deviceStatusRef.current).forEach(deviceId => {
-        updateDeviceStatus(deviceId, false);
-      });
       sendPushNotification('🔌 Connection Lost', 'Lost connection to MQTT broker');
     }
 
     wasMqttConnectedRef.current = mqttConnected;
-  }, [mqttConnected, sendPushNotification, updateDeviceStatus]);
+  }, [mqttConnected, sendPushNotification]);
 
   useEffect(() => {
     return () => {
@@ -290,9 +303,10 @@ const ControlPage = ({ navigation }) => {
     const message = new Paho.Message(start ? duration.toString() : '0');
     message.destinationName = targetTopic;
     message.qos = 1;
+    message.retained = false;
     client.send(message);
 
-    const deviceInfo = ` for device "${currentDevice.name}"`;
+    const deviceInfo = ` for device "${currentDevice.id}"`;
     if (start) {
       sendPushNotification(
         '⏱️ Pump Starting',
@@ -302,7 +316,7 @@ const ControlPage = ({ navigation }) => {
       timerRef.current = setTimeout(() => {
         setIsRunning(false);
         setPumpStatus('off');
-        handlePumpStatusChange('off', currentDevice.name);
+        handlePumpStatusChange('off', currentDevice.id);
       }, duration * 1000);
     } else {
       sendPushNotification('🛑 Stopping Pump', `Sending stop command${deviceInfo}...`);
@@ -323,13 +337,15 @@ const ControlPage = ({ navigation }) => {
     // DeviceSelector only calls this for selectable devices
     setCurrentDevice(device);
     // Reset pump status when switching devices
-    setPumpStatus('off');
-    setIsRunning(false);
+    const pumpStatusForDevice = pumpStatusesRef.current[device.id] || 'off';
+    lastPumpStatusRef.current = pumpStatusForDevice;
+    setPumpStatus(pumpStatusForDevice);
+    setIsRunning(pumpStatusForDevice === 'on');
     if (timerRef.current) {
       clearTimeout(timerRef.current);
     }
 
-    sendPushNotification('🔄 Device Switched', `Now controlling device: ${device.name}`);
+    sendPushNotification('🔄 Device Switched', `Now controlling device: ${formatDeviceId(device.id)}`);
   };
 
   const deviceAvailable = isDeviceAvailable();
@@ -384,7 +400,7 @@ const ControlPage = ({ navigation }) => {
           <View style={styles.cardHeader}>
             <MaterialIcons name='opacity' size={24} color='#5E72E4' />
             <Text style={styles.cardTitle}>
-              Pump Controller {currentDevice ? `(${currentDevice.name})` : ''}
+              Pump Controller {currentDevice ? `(${formatDeviceId(currentDevice.id)})` : ''}
             </Text>
             <TouchableOpacity style={styles.testNotificationButton} onPress={testNotification}>
               <MaterialIcons name='notifications' size={20} color='#5E72E4' />
@@ -409,7 +425,7 @@ const ControlPage = ({ navigation }) => {
               <Slider
                 style={styles.slider}
                 minimumValue={1}
-                maximumValue={60}
+                maximumValue={300}
                 step={1}
                 value={duration}
                 onValueChange={setDuration}

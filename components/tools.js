@@ -2,43 +2,24 @@
  * Parse a JSON payload and return the payload as an Array
  * Handles both: {"payload": [...]} and {"payload": "[...]"}
  * @param {string} jsonString - JSON string with payload
- * @returns {Array} - The payload as an array, or empty array if parsing fails
+ * @returns {Array} - The unwrapped payload array
  */
 export const parseArrayPayload = jsonString => {
-  try {
-    // Try standard JSON parse first
-    try {
-      const parsed = JSON.parse(jsonString);
-      if (!parsed) return [];
-
-      if (Array.isArray(parsed.payload)) {
-        return parsed.payload;
-      }
-      if (typeof parsed.payload === 'string') {
-        const inner = JSON.parse(parsed.payload);
-        return Array.isArray(inner) ? inner : [];
-      }
-    } catch (parseError) {
-      // Handle malformed JSON where inner quotes aren't escaped
-      // e.g., {"payload":"["0:8:0:60:127"]","timestamp":"..."}
-      const match = jsonString.match(/"payload"\s*:\s*"\[([^\]]*)\]"/);
-      if (match) {
-        const innerContent = match[1];
-        if (!innerContent || innerContent.trim() === '') {
-          return [];
-        }
-        // Split by "," and clean up quotes
-        const items = innerContent
-          .split(/",\s*"/)
-          .map(item => item.replace(/^"|"$/g, '').trim())
-          .filter(item => item.length > 0);
-        return items;
-      }
-    }
-    return [];
-  } catch (e) {
-    return [];
+  let parsed = JSON.parse(jsonString);
+  if (
+    parsed &&
+    typeof parsed === 'object' &&
+    !Array.isArray(parsed) &&
+    Object.prototype.hasOwnProperty.call(parsed, 'payload')
+  ) {
+    parsed = parsed.payload;
   }
+
+  if (typeof parsed === 'string') parsed = JSON.parse(parsed);
+  if (!Array.isArray(parsed)) {
+    throw new Error('Schedule response payload must be a JSON array.');
+  }
+  return parsed;
 };
 
 /**

@@ -1,18 +1,12 @@
-import React from 'react';
-import { NotificationProvider } from './services/notifications';
-import { AuthProvider } from './services/auth';
-import { MqttProvider } from './services/mqtt';
-import AppNavigator from './navigation/AppNavigator';
+import React from "react";
+import AppNavigator from "./navigation/AppNavigator";
+import { MqttProvider } from "./services/mqtt";
 
 const App = () => {
   return (
-    <AuthProvider>
-      <MqttProvider>
-        <NotificationProvider>
-          <AppNavigator />
-        </NotificationProvider>
-      </MqttProvider>
-    </AuthProvider>
+    <MqttProvider>
+      <AppNavigator />
+    </MqttProvider>
   );
 };
 

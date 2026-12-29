@@ -22,11 +22,11 @@ def wifisave():
     # Print form data to console
     print("Form Data Received:")
     print(f"SSID: {request.form.get('s')}")
-    print(f"Password: {request.form.get('p')}")
+    print("Wi-Fi password: [REDACTED]")
     print(f"MQTT Server: {request.form.get('mqtt_server')}")
     print(f"MQTT Port: {request.form.get('mqtt_port')}")
-    print(f"Username: {request.form.get('username')}")
-    print(f"Password: {request.form.get('password')}")
+    print("MQTT username: [REDACTED]")
+    print("MQTT password: [REDACTED]")
     
     # Return a 200 OK response
     return '', 200
