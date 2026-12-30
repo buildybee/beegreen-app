@@ -87,16 +87,11 @@ const DevicePage = ({ navigation }) => {
 
   const subscribedDevicesRef = useRef(new Set());
   const wasMqttConnectedRef = useRef(false);
-  const mqttConnectionRef = useRef({ client: mqttClient, connected: mqttConnected });
 
   // Calibration state
   const [calibratingDeviceId, setCalibratingDeviceId] = useState(null);
 
   const [deviceStatus, setDeviceStatus] = useState({});
-
-  useEffect(() => {
-    mqttConnectionRef.current = { client: mqttClient, connected: mqttConnected };
-  }, [mqttClient, mqttConnected]);
 
   // Handle MQTT version messages
   const handleMqttMessage = useCallback(
@@ -442,72 +437,6 @@ const DevicePage = ({ navigation }) => {
     await refreshDevices();
   };
 
-  const waitForFreshTickerMessage = (deviceId, timeoutMs = 120000) =>
-    new Promise((resolve, reject) => {
-      let settled = false;
-      let subscribedClient = null;
-      let reconnecting = false;
-      let interval;
-      const deadline = Date.now() + timeoutMs;
-
-      const finish = (callback, value) => {
-        if (settled) return;
-        settled = true;
-        clearInterval(interval);
-        unsubscribe();
-        callback(value);
-      };
-
-      const unsubscribe = addMessageListener(message => {
-        const topic = message.destinationName;
-        if (
-          parseDeviceIdFromTopic(topic) === deviceId &&
-          (topic === `${deviceId}/version` || topic === `${deviceId}/status`) &&
-          message.retained === false
-        ) {
-          finish(resolve);
-        }
-      });
-
-      const checkConnectionAndSubscribe = async () => {
-        if (settled) return;
-        if (Date.now() >= deadline) {
-          finish(reject, new Error('No fresh MQTT message was received from the ticker within two minutes.'));
-          return;
-        }
-
-        const { client, connected } = mqttConnectionRef.current;
-        if (!client || !connected || !client.isConnected()) {
-          subscribedClient = null;
-          subscribedDevicesRef.current.delete(deviceId);
-          if (!reconnecting) {
-            reconnecting = true;
-            try {
-              await reconnect();
-            } catch (error) {
-              console.warn('DevicePage: MQTT reconnect attempt failed:', error.message);
-            } finally {
-              reconnecting = false;
-            }
-          }
-          return;
-        }
-
-        if (client !== subscribedClient || !subscribedDevicesRef.current.has(deviceId)) {
-          try {
-            subscribeToDeviceTree(client, deviceId);
-            subscribedClient = client;
-            subscribedDevicesRef.current.add(deviceId);
-          } catch (error) {
-            finish(reject, error);
-          }
-        }
-      };
-
-      interval = setInterval(checkConnectionAndSubscribe, 1000);
-      checkConnectionAndSubscribe();
-    });
-
   /**
    * Fetch device info and extract device ID from HTML response
    * @returns {Promise<string|null>} - Device ID or null if not found
@@ -778,9 +707,6 @@ const DevicePage = ({ navigation }) => {
       setPairingStatus('Refreshing your device list...');
       await refreshAccountDevices(config, currentDeviceId);
 
-      setPairingStatus('Waiting for a fresh MQTT message from the ticker...');
-      await waitForFreshTickerMessage(currentDeviceId);
-
       await updateConfig({
         deviceAdded: true,
         wifiSSID,
@@ -793,7 +719,7 @@ const DevicePage = ({ navigation }) => {
 
       Alert.alert(
         'Success',
-        `Ticker ${currentDeviceId} is paired and has sent a fresh MQTT message. The MQTT pair remains securely stored for reconnects.`
+        `Ticker ${currentDeviceId} is paired successfully. The MQTT pair remains securely stored for reconnects.`
       );
       setShowWifiForm(false);
       setShowWifiModal(false);
@@ -835,9 +761,36 @@ const DevicePage = ({ navigation }) => {
           text: 'Delete',
           style: 'destructive',
           onPress: async () => {
-            const success = await deleteDevice(deviceId);
-            if (!success) {
-              Alert.alert('Error', 'Failed to delete device');
+            try {
+              if (!savedData2?.accessToken) {
+                throw new Error('Your sign-in session is missing. Sign in again and retry.');
+              }
+
+              const response = await deviceFetch(
+                `${API_BASE_URL}/devices/${encodeURIComponent(deviceId)}`,
+                {
+                  method: 'DELETE',
+                  headers: { Authorization: `Bearer ${savedData2.accessToken}` },
+                }
+              );
+              const responseData = await readApiResponse(response);
+              if (!response.ok) {
+                throw new Error(getApiErrorMessage(responseData));
+              }
+
+              if (!(await deleteDevice(deviceId))) {
+                throw new Error('The device was removed from your account but could not be removed from this phone.');
+              }
+
+              subscribedDevicesRef.current.delete(deviceId);
+              setDeviceStatus(previousStatus => {
+                const updatedStatus = { ...previousStatus };
+                delete updatedStatus[deviceId];
+                return updatedStatus;
+              });
+            } catch (error) {
+              console.error(`Unable to delete device ${deviceId}:`, error);
+              Alert.alert('Delete failed', error.message || 'Failed to delete device.');
             }
           },
         },
