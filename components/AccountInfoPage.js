@@ -2,21 +2,26 @@ import React, { useCallback } from 'react';
 import { View, StyleSheet, SafeAreaView, Text, TouchableOpacity, Alert } from 'react-native';
 import { MaterialIcons } from '@expo/vector-icons';
 import { useAuth } from '../services/auth';
+import { useMqtt } from '../services/mqtt';
 
-const AccountInfoPage = () => {
+const AccountInfoPage = ({ onLogout }) => {
   // Get config and logout from auth context
   const { config, logout } = useAuth();
+  const { disconnect } = useMqtt();
 
   /**
    * Perform logout - clears auth state and navigates to login automatically
    */
   const handleLogout = useCallback(async () => {
-    const success = await logout();
-    if (!success) {
+    try {
+      disconnect();
+      await logout();
+      onLogout();
+    } catch (error) {
+      console.error('Unable to log out:', error);
       Alert.alert('Error', 'Failed to logout. Please try again.');
     }
-    // Navigation to login page happens automatically via AuthContext
-  }, [logout]);
+  }, [disconnect, logout, onLogout]);
 
   /**
    * Show confirmation dialog before logout

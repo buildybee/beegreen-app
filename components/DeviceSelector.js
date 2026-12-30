@@ -20,6 +20,7 @@ import {
   ScrollView,
   TouchableOpacity,
 } from 'react-native';
+import { formatDeviceId } from '../services/devices';
 
 const DeviceSelector = ({
   devices = [],
@@ -88,7 +89,7 @@ const DeviceSelector = ({
             chipStyle.isOffline && styles.deviceChipTextOffline,
           ]}
         >
-          {device.name}
+          {formatDeviceId(device.id)}
         </Text>
       </TouchableOpacity>
     );

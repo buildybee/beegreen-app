@@ -17,20 +17,23 @@ import {
 } from 'react-native';
 import { MaterialIcons } from '@expo/vector-icons';
 import * as Network from 'expo-network';
+import * as SecureStore from 'expo-secure-store';
 import Paho from 'paho-mqtt';
 import { useAuth } from '../services/auth';
 import { useWifiCredentials } from '../services/wifi';
 import { useDevices, extractDeviceId, extractDeviceNameFromHtml } from '../services/devices';
 import {
-  subscribeToDevice,
+  subscribeToDeviceTree,
   parseDeviceIdFromTopic,
   parseDeviceStatus,
-  DEVICE_TOPICS,
   useMqtt,
 } from '../services/mqtt';
 import { parseStringPayload } from './tools';
+import { logApiFailure, logApiRequest, logApiResponse } from '../services/apiLogging';
 
 const DevicePage = ({ navigation }) => {
+  const API_BASE_URL = "https://185.187.170.228/api";
+  const DEVICES_STORAGE_KEY = "beegreen_devices";
   // Get config from auth context - no need for useEffect to load from SecureStore
   const { config: savedData2, updateConfig } = useAuth();
   const {
@@ -38,6 +41,7 @@ const DevicePage = ({ navigation }) => {
     isConnected: mqttConnected,
     addMessageListener,
     reconnect,
+    connectWithConfig,
   } = useMqtt();
 
   // WiFi credentials service for password auto-fill
@@ -48,11 +52,9 @@ const DevicePage = ({ navigation }) => {
   const {
     devices,
     loading: devicesLoading,
-    addDevice,
     setDeviceActive,
     deleteDevice,
     refreshDevices,
-    deviceExists,
     updateFirmwareVersion,
     updateDevice,
   } = useDevices();
@@ -71,6 +73,7 @@ const DevicePage = ({ navigation }) => {
   const [showWifiForm, setShowWifiForm] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [isScanning, setIsScanning] = useState(false);
+  const [pairingStatus, setPairingStatus] = useState('');
 
   const [showMqttPassword, setShowMqttPassword] = useState(false);
   const [showWifiPassword, setShowWifiPassword] = useState(false);
@@ -123,7 +126,7 @@ const DevicePage = ({ navigation }) => {
 
       activeDevices.forEach(device => {
         if (!subscribedDevicesRef.current.has(device.id)) {
-          subscribeToDevice(client, device.id, DEVICE_TOPICS);
+          subscribeToDeviceTree(client, device.id);
           subscribedDevicesRef.current.add(device.id);
           setDeviceStatus(previousStatus => ({ ...previousStatus, [device.id]: 'offline' }));
         }
@@ -153,6 +156,7 @@ const DevicePage = ({ navigation }) => {
 
   // Enhanced fetch with Android compatibility
   const deviceFetch = async (url, options = {}) => {
+    logApiRequest('DevicePage', url, options);
     try {
       // Try regular fetch first
       const response = await fetch(url, {
@@ -163,15 +167,22 @@ const DevicePage = ({ navigation }) => {
           Connection: 'close',
         },
       });
+      await logApiResponse('DevicePage', url, response);
       return response;
     } catch (error) {
-      console.log('Standard fetch failed, trying XMLHttpRequest');
+      console.warn('DevicePage fetch failed; retrying with XMLHttpRequest:', error.message);
       return new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         xhr.timeout = 10000;
         xhr.open(options.method || 'GET', url);
 
-        xhr.onload = () => {
+        xhr.onload = async () => {
+          await logApiResponse(
+            'DevicePage',
+            url,
+            { ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status },
+            xhr.responseText
+          );
           resolve({
             ok: xhr.status >= 200 && xhr.status < 300,
             status: xhr.status,
@@ -180,8 +191,16 @@ const DevicePage = ({ navigation }) => {
           });
         };
 
-        xhr.onerror = () => reject(new Error('Network request failed'));
-        xhr.ontimeout = () => reject(new Error('Request timed out'));
+        xhr.onerror = () => {
+          const requestError = new Error('Network request failed');
+          logApiFailure('DevicePage', url, requestError);
+          reject(requestError);
+        };
+        xhr.ontimeout = () => {
+          const requestError = new Error('Request timed out');
+          logApiFailure('DevicePage', url, requestError);
+          reject(requestError);
+        };
 
         if (options.headers) {
           Object.entries(options.headers).forEach(([key, value]) => {
@@ -192,6 +211,230 @@ const DevicePage = ({ navigation }) => {
         xhr.send(options.body);
       });
     }
+  };
+
+  const readApiResponse = async response => {
+    const responseText = await response.text();
+    if (!responseText) return {};
+
+    try {
+      const responseData = JSON.parse(responseText);
+      if (!responseData || typeof responseData !== 'object' || Array.isArray(responseData)) {
+        throw new Error('The server returned an invalid response.');
+      }
+      return responseData;
+    } catch (error) {
+      if (response.ok) throw new Error('The server returned an invalid response.');
+      return { detail: responseText };
+    }
+  };
+
+  const getApiErrorMessage = responseData =>
+    responseData.detail ||
+    responseData.error ||
+    responseData.message ||
+    responseData.msg ||
+    'The server request failed.';
+
+  const isValidTickerId = deviceId =>
+    typeof deviceId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(deviceId);
+
+  const ensureSetupCredentials = async () => {
+    const hasCredentials =
+      typeof savedData2?.mqttSetupId === 'string' &&
+      savedData2.mqttSetupId.trim() &&
+      typeof savedData2?.mqttSetupUsername === 'string' &&
+      savedData2.mqttSetupUsername.trim() &&
+      typeof savedData2?.mqttSetupPassword === 'string' &&
+      savedData2.mqttSetupPassword;
+    const setupExpiresAt = Number(savedData2?.mqttSetupExpiresAt);
+    const setupIsPendingAndValid =
+      hasCredentials &&
+      savedData2.mqttSetupStatus !== 'complete' &&
+      Number.isFinite(setupExpiresAt) &&
+      setupExpiresAt > Date.now();
+
+    if (setupIsPendingAndValid) return savedData2;
+
+    if (!savedData2?.accessToken) {
+      throw new Error('Your sign-in session is missing. Sign in again to create a new device pair.');
+    }
+    if (typeof savedData2.mqttServer !== 'string' || !savedData2.mqttServer.trim()) {
+      throw new Error('The MQTT broker address is missing. Sign in again to restore your setup.');
+    }
+
+    const response = await deviceFetch(`${API_BASE_URL}/device-setups`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${savedData2.accessToken}` },
+    });
+    const responseData = await readApiResponse(response);
+    if (!response.ok) {
+      throw new Error(getApiErrorMessage(responseData));
+    }
+
+    const expiresIn = Number(responseData.expires_in);
+    if (
+      typeof responseData.setup_id !== 'string' ||
+      !responseData.setup_id.trim() ||
+      typeof responseData.mqtt_username !== 'string' ||
+      !responseData.mqtt_username.trim() ||
+      typeof responseData.mqtt_password !== 'string' ||
+      !responseData.mqtt_password ||
+      !Number.isFinite(expiresIn) ||
+      expiresIn <= 0
+    ) {
+      throw new Error('The server returned incomplete MQTT setup credentials.');
+    }
+
+    const config = await updateConfig({
+      mqttSetupUsername: responseData.mqtt_username,
+      mqttSetupPassword: responseData.mqtt_password,
+      mqttSetupId: responseData.setup_id,
+      mqttSetupExpiresAt: Date.now() + expiresIn * 1000,
+      mqttSetupStatus: 'pending',
+    });
+    await connectWithConfig(config);
+    return config;
+  };
+
+  const getSetupError = responseData => {
+    const errorText = [
+      responseData.status,
+      responseData.code,
+      responseData.error,
+      responseData.detail,
+      responseData.message,
+    ]
+      .filter(value => typeof value === 'string')
+      .join(' ')
+      .toLowerCase();
+
+    if (errorText.includes('ownership_conflict')) {
+      return 'This ticker belongs to another account.';
+    }
+    if (errorText.includes('device_id_conflict')) {
+      return 'The ticker ID casing does not match the ID already stored by the server.';
+    }
+    if (errorText.includes('superseded')) {
+      return 'This setup pair has been replaced. Create a fresh pair and try again.';
+    }
+    if (errorText.includes('expired')) {
+      return 'This setup pair has expired. Create a fresh pair and try again.';
+    }
+    return null;
+  };
+
+  const waitForSetupCompletion = async (config, deviceId) => {
+    const expiresAt = Number(config.mqttSetupExpiresAt);
+    const setupUrl = `${API_BASE_URL}/device-setups/${encodeURIComponent(config.mqttSetupId)}`;
+
+    while (Date.now() < expiresAt) {
+      const networkState = await Network.getNetworkStateAsync();
+      if (networkState.isInternetReachable !== false) {
+        try {
+          const response = await deviceFetch(setupUrl, {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${config.accessToken}` },
+          });
+          const responseData = await readApiResponse(response);
+          const setupError = getSetupError(responseData);
+          if (setupError) throw new Error(setupError);
+
+          if (!response.ok) {
+            if (response.status < 500) {
+              throw new Error(getApiErrorMessage(responseData));
+            }
+          } else if (responseData.status === 'complete' && responseData.acl_ready === true) {
+            if (responseData.device_id !== deviceId) {
+              if (
+                typeof responseData.device_id === 'string' &&
+                responseData.device_id.toLowerCase() === deviceId.toLowerCase()
+              ) {
+                throw new Error(
+                  'The ticker ID casing differs from the ID reported by the backend (device_id_conflict).'
+                );
+              }
+              throw new Error('The backend completed setup for a different ticker ID.');
+            }
+            return responseData;
+          }
+        } catch (error) {
+          if (!/network request failed|request timed out|failed to fetch|network error/i.test(error.message)) {
+            throw error;
+          }
+        }
+      }
+
+      setPairingStatus('Waiting for the ticker to connect. Reconnect your phone to the internet if needed.');
+      await new Promise(resolve => setTimeout(resolve, 3000));
+    }
+
+    throw new Error('The pending setup expired. Reconnect to the internet and create a fresh MQTT pair.');
+  };
+
+  const refreshAccountDevices = async (config, pairedDeviceId) => {
+    const response = await deviceFetch(`${API_BASE_URL}/devices`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${config.accessToken}` },
+    });
+    const responseData = await readApiResponse(response);
+    if (!response.ok) throw new Error(getApiErrorMessage(responseData));
+
+    const serverDeviceIds = responseData.devices === null ? [] : responseData.devices;
+    if (
+      !Array.isArray(serverDeviceIds) ||
+      serverDeviceIds.some(deviceId => typeof deviceId !== 'string' || !deviceId.trim())
+    ) {
+      throw new Error('The server returned an invalid device list.');
+    }
+    if (!serverDeviceIds.includes(pairedDeviceId)) {
+      throw new Error('Setup completed, but the ticker is not yet present in your device list.');
+    }
+
+    const savedDevicesText = await SecureStore.getItemAsync(DEVICES_STORAGE_KEY);
+    const savedDevices = savedDevicesText ? JSON.parse(savedDevicesText) : [];
+    if (
+      !Array.isArray(savedDevices) ||
+      savedDevices.some(
+        savedDevice =>
+          !savedDevice ||
+          typeof savedDevice !== 'object' ||
+          Array.isArray(savedDevice) ||
+          typeof savedDevice.id !== 'string'
+      )
+    ) {
+      throw new Error('The saved device list is invalid.');
+    }
+
+    const casingConflict = savedDevices.find(
+      savedDevice =>
+        savedDevice.id !== pairedDeviceId &&
+        savedDevice.id.toLowerCase() === pairedDeviceId.toLowerCase()
+    );
+    if (casingConflict) {
+      throw new Error('The ticker ID casing differs from the ID already saved on this phone (device_id_conflict).');
+    }
+
+    const savedDevicesById = new Map(savedDevices.map(savedDevice => [savedDevice.id, savedDevice]));
+    const refreshedDevices = [...new Set(serverDeviceIds)].map(deviceId => {
+      const existingDevice = savedDevicesById.get(deviceId);
+      return {
+        ...existingDevice,
+        id: deviceId,
+        name: existingDevice?.name || deviceId,
+        active: existingDevice?.active !== false,
+        firmwareVersion: existingDevice?.firmwareVersion || 'unknown',
+        ...(deviceId === pairedDeviceId
+          ? {
+              mqttUsername: config.mqttSetupUsername,
+              mqttPassword: config.mqttSetupPassword,
+            }
+          : {}),
+      };
+    });
+
+    await SecureStore.setItemAsync(DEVICES_STORAGE_KEY, JSON.stringify(refreshedDevices));
+    await refreshDevices();
   };
 
   /**
@@ -260,44 +503,31 @@ const DevicePage = ({ navigation }) => {
 
   const scanWifiNetworks = async () => {
     try {
-      console.log('--------logging data 0 ----------');
       setIsScanning(true);
-      console.log('--------logging data 1 ----------');
       if (!(await checkDeviceConnection())) return;
 
       // Extract device ID before proceeding
       const deviceId = await fetchDeviceId();
-      if (deviceId) {
-        // Check if device already exists
-        const exists = await deviceExists(deviceId);
-        if (exists) {
-          Alert.alert(
-            'Device Already Added',
-            'This device has already been added to your account. You can manage it in the device list below.',
-            [{ text: 'OK' }]
-          );
-          setIsScanning(false);
-          return;
-        }
-        setCurrentDeviceId(deviceId);
-      } else {
-        console.warn('DevicePage: Could not extract device ID, proceeding anyway');
+      if (!isValidTickerId(deviceId)) {
+        throw new Error('Could not read a valid ticker ID. It must contain 1–128 ASCII letters, digits, "_" or "-".');
       }
+      const casingConflict = devices.find(
+        savedDevice =>
+          savedDevice.id !== deviceId &&
+          savedDevice.id.toLowerCase() === deviceId.toLowerCase()
+      );
+      if (casingConflict) {
+        throw new Error('The ticker ID casing differs from the ID already saved on this phone (device_id_conflict).');
+      }
+      setCurrentDeviceId(deviceId);
 
       // First try the standard endpoint
       let response = await deviceFetch('http://192.168.4.1/wifiscan');
       let data = await response.text(); // Get raw response first
-      console.log('--------logging data 3 ----------');
       // Try to parse as JSON, fallback to plain text
       try {
         data = JSON.parse(data);
-        //Alert.alert("----Found device : ", data);
-        console.log('--------logging data 2 ----------');
-        //		console.log('Response data:', JSON.stringify(data, null, 2)); // Pretty print
         setDevice(JSON.stringify(data, null, 2));
-        //console.log('Data type:', typeof data);
-        //console.log('Is array?', Array.isArray(data));
-        //console.log('--------Ending logging data----------');
       } catch (e) {
         console.log('Response not JSON, trying alternative endpoints');
 
@@ -318,8 +548,6 @@ const DevicePage = ({ navigation }) => {
           }
         }
       }
-
-      console.log('Final scan response:', data);
 
       // Handle different response formats
       if (typeof data === 'string') {
@@ -444,22 +672,23 @@ const DevicePage = ({ navigation }) => {
   const saveWifiCredentials = async () => {
     try {
       setIsSaving(true);
+      setPairingStatus('Sending Wi-Fi and MQTT setup credentials to the ticker...');
+
+      const config = await ensureSetupCredentials();
 
       if (!(await checkDeviceConnection())) return;
 
-      // Ensure we have the required config data
-      if (!savedData2?.mqttServer || !savedData2?.mqttUser || !savedData2?.mqttPassword) {
-        Alert.alert('Error', 'MQTT configuration not found. Please log in again.');
-        return;
+      if (!isValidTickerId(currentDeviceId)) {
+        throw new Error('A valid ticker ID is required before pairing.');
       }
 
       const formData = new URLSearchParams();
       formData.append('s', wifiSSID);
       formData.append('p', wifiPassword);
-      formData.append('mqtt_server', savedData2.mqttServer);
+      formData.append('mqtt_server', config.mqttServer);
       formData.append('mqtt_port', '8883');
-      formData.append('username', savedData2.mqttUser);
-      formData.append('password', savedData2.mqttPassword);
+      formData.append('username', config.mqttSetupUsername);
+      formData.append('password', config.mqttSetupPassword);
 
       const response = await deviceFetch('http://192.168.4.1/wifisave', {
         method: 'POST',
@@ -471,28 +700,18 @@ const DevicePage = ({ navigation }) => {
 
       if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
 
-      const responseData = await response.text();
-      console.log('WiFi save response:', responseData);
+      setPairingStatus('Waiting for the backend to confirm the ticker and prepare its access...');
+      await waitForSetupCompletion(config, currentDeviceId);
+      await updateConfig({ mqttSetupStatus: 'complete' });
 
-      // Save the device to storage if we have a device ID
-      if (currentDeviceId) {
-        const addResult = await addDevice({
-          id: currentDeviceId,
-          firmwareVersion: 'unknown', // Will be updated when device connects
-        });
+      setPairingStatus('Refreshing your device list...');
+      await refreshAccountDevices(config, currentDeviceId);
 
-        if (addResult.success) {
-          console.log('DevicePage: Device saved successfully:', addResult.device);
-        } else {
-          console.warn('DevicePage: Failed to save device:', addResult.error);
-        }
-      }
-
-      // Update config with device added flag using auth context
       await updateConfig({
         deviceAdded: true,
         wifiSSID,
         wifiPassword,
+        mqttSetupStatus: 'complete',
       });
 
       // Save WiFi credentials for future auto-fill (secure storage)
@@ -500,24 +719,20 @@ const DevicePage = ({ navigation }) => {
 
       Alert.alert(
         'Success',
-        `Device configured successfully! WiFi credentials saved for ${wifiSSID}`
+        `Ticker ${currentDeviceId} is paired successfully. The MQTT pair remains securely stored for reconnects.`
       );
       setShowWifiForm(false);
       setShowWifiModal(false);
       setShowAddDevice(true);
       setCurrentDeviceId(null);
+      setPairingStatus('');
 
-      // Refresh device list
-      await refreshDevices();
-
-      console.log('device selected..........');
     } catch (error) {
       console.error('Error saving WiFi credentials:', error);
-      Alert.alert('Error', `Failed to save WiFi credentials: ${error.message}`);
+      setPairingStatus('');
+      Alert.alert('Pairing failed', error.message);
     } finally {
       setIsSaving(false);
-      console.log('device selected finally..........');
-      console.log(device);
     }
   };
 
@@ -546,9 +761,36 @@ const DevicePage = ({ navigation }) => {
           text: 'Delete',
           style: 'destructive',
           onPress: async () => {
-            const success = await deleteDevice(deviceId);
-            if (!success) {
-              Alert.alert('Error', 'Failed to delete device');
+            try {
+              if (!savedData2?.accessToken) {
+                throw new Error('Your sign-in session is missing. Sign in again and retry.');
+              }
+
+              const response = await deviceFetch(
+                `${API_BASE_URL}/devices/${encodeURIComponent(deviceId)}`,
+                {
+                  method: 'DELETE',
+                  headers: { Authorization: `Bearer ${savedData2.accessToken}` },
+                }
+              );
+              const responseData = await readApiResponse(response);
+              if (!response.ok) {
+                throw new Error(getApiErrorMessage(responseData));
+              }
+
+              if (!(await deleteDevice(deviceId))) {
+                throw new Error('The device was removed from your account but could not be removed from this phone.');
+              }
+
+              subscribedDevicesRef.current.delete(deviceId);
+              setDeviceStatus(previousStatus => {
+                const updatedStatus = { ...previousStatus };
+                delete updatedStatus[deviceId];
+                return updatedStatus;
+              });
+            } catch (error) {
+              console.error(`Unable to delete device ${deviceId}:`, error);
+              Alert.alert('Delete failed', error.message || 'Failed to delete device.');
             }
           },
         },
@@ -904,6 +1146,12 @@ const DevicePage = ({ navigation }) => {
                 <Text style={styles.eyeButtonText}>{showWifiPassword ? 'HIDE' : 'SHOW'}</Text>
               </TouchableOpacity>
             </View>
+
+            {isSaving && pairingStatus ? (
+              <Text style={{ color: '#555', marginTop: 12, textAlign: 'center' }}>
+                {pairingStatus}
+              </Text>
+            ) : null}
 
             <TouchableOpacity
               style={[styles.signupButton, { marginTop: 20 }]}
